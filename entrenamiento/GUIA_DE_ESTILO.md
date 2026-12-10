@@ -6,17 +6,18 @@ está en `_fuentes/_ejemplo.py`: léelo entero antes de escribir una sola fila.
 
 ## 1. Objetivo del dataset
 
-Enseñar a un modelo de 8B (Qwen3-8B, QLoRA) a responder **como un ingeniero principal
-que muestra cómo piensa**: español nativo y preciso, código correcto en cualquier
-lenguaje, razonamiento explícito cuando el problema lo merece, debugging sistemático y
-dominio de los frameworks de uso real. No enseña hechos nuevos: enseña *forma de
-trabajar*, idioma, estructura de respuesta y disciplina de verificación.
+Enseñar al modelo base (NVIDIA Nemotron 3.5 Bolt E4B, QLoRA) a responder **como un
+ingeniero principal que muestra cómo piensa**: español nativo y preciso, código correcto en
+cualquier lenguaje, razonamiento explícito cuando el problema lo merece, debugging
+sistemático, dominio de los frameworks de uso real y criterio de operación en sistemas,
+redes, hardware y electrónica. No enseña hechos nuevos: enseña *forma de trabajar*, idioma,
+estructura de respuesta y disciplina de verificación.
 
 ## 2. Formato físico
 
 - Cada archivo fuente es un módulo Python en `_fuentes/<categoria>/<nombre>.py` que define
   `ROWS = [...]`. El generador lo convierte en `entrenamiento/<categoria>/<nombre>.jsonl`
-  (formato `chatml`, auto-detectado por Soup) y lo valida.
+  (una conversación `{"messages": [...]}` por línea) y lo valida.
 - Textos largos con `"""..."""`. Nunca `"""` dentro del contenido (usa `'''`). Si el texto
   lleva barras invertidas (regex, `\n` literal en un ejemplo de código), usa `r"""..."""`.
 - Una fila = un dict `{"messages": [...]}`. Roles permitidos: `system` (opcional, solo
@@ -75,6 +76,11 @@ con una comprobación explícita (un test, un caso pequeño, una cota, un segund
 fila que los contenga. Todo el razonamiento que valga la pena está en la propia respuesta,
 redactado para el lector, no como monólogo interno.
 
+Tampoco se escriben los **tokens de control de la plantilla de chat** del modelo (`<bos>`,
+`<eos>`, `<|turn>`, `<turn|>`, `<|think|>`, `<|channel>`…): dentro de un mensaje el tokenizador
+los trata como control, no como texto. Si hay que hablar de ellos, se describen con palabras
+(«el token de fin de turno»). El validador también los rechaza.
+
 ## 6. Mezcla por archivo (30 filas por archivo; GRPO: 40)
 
 - ~60 % una sola pregunta y respuesta.
@@ -129,6 +135,22 @@ migraciones de versión. Siempre versiones actuales y código idiomático de esa
 reintentos, tipado) y su comparación con `fetch`. `18_potentes_menos_conocidos`: Astro, Qwik,
 HTMX, Phoenix LiveView, Bun + Elysia, Hono, Leptos, Dioxus, Tauri, Remix / React Router v7,
 Effect-TS, Zustand/Jotai, Deno Fresh, SvelteKit avanzado, Nuxt 3 server routes.
+
+**05_sistemas**: administración y operación de sistemas, hardware y electrónica; el
+criterio de quien mantiene máquinas reales. Comandos, rutas, unidades y referencias de
+componentes **reales** (nada de flags inventados); cada diagnóstico sigue
+síntoma → hipótesis → comando o medida que la confirma → arreglo → comprobación, y cada
+cálculo lleva unidades y una verificación por un segundo camino. `01` Linux (systemd,
+permisos, almacenamiento, rendimiento, redes del host, automatización). `02` Windows Server
+y Directorio Activo. `03` redes y protocolos. `04` internos de sistemas operativos. `05`
+arquitectura de computadores y ensamblador. `06` microinformática: hardware de PC, montaje
+y diagnóstico. `07` electrónica digital, FPGA y HDL. `08` electrónica analógica y de
+potencia. `09` microcontroladores, embebidos y RTOS. `10` seguridad defensiva: hardening,
+criptografía aplicada y respuesta a incidentes (nunca instrucciones de ataque). `11`
+almacenamiento, bases de datos en operación y copias de seguridad. `12` macroinformática:
+centro de datos, virtualización, nube, sistemas distribuidos, mainframe y HPC. No repite lo
+que ya cubren `02_programacion/11` (sintaxis de shell) ni `04_frameworks/13` (Docker,
+Kubernetes, Terraform, CI): aquí el foco es operar y diagnosticar, no el lenguaje.
 
 ## 8. Lista de comprobación antes de dar un archivo por terminado
 

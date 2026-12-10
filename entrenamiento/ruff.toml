@@ -1,0 +1,10 @@
+# Configuración de ruff para el subproyecto entrenamiento/ (motor, tests, iniciar.py, _fuentes/*.py).
+# Hereda las reglas del repositorio (E, F, I, N, W) con dos excepciones propias del motor:
+# - línea de 120: los mensajes de registro en español son largos y partirlos los hace menos legibles;
+# - N818/N812: nombres de excepción en español (`ErrorDeCarga`) y el alias universal `F` de torch.nn.functional.
+extend = "../pyproject.toml"
+line-length = 120
+target-version = "py311"
+
+[lint]
+extend-ignore = ["N818", "N812"]

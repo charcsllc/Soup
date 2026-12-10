@@ -1,0 +1,18 @@
+# Dependencias del motor de entrenamiento (entrenamiento/motor).
+# Versiones fijadas a las verificadas con el checkpoint de Nemotron 3.5 Bolt E4B (arquitectura gemma4).
+# iniciar.py las instala con `uv pip install --torch-backend auto`, que elige la variante de
+# PyTorch (CUDA o CPU) según la GPU detectada en la máquina.
+torch==2.15.0
+transformers==5.27.0
+peft==0.22.0
+accelerate==1.16.0
+safetensors==0.8.0
+huggingface-hub==2.6.0
+tokenizers==0.23.3
+numpy==2.5.5
+# bitsandbytes aporta la cuantización NF4 que hace caber el modelo en 8 GB. No tiene soporte
+# para macOS: allí el motor entrena en bf16 sin cuantizar (necesita bastante más memoria).
+bitsandbytes==0.50.2; sys_platform != "darwin"
+# Herramientas de verificación del propio motor (pytest, ruff).
+pytest==9.0.3
+ruff==0.17.6

@@ -1,0 +1,52 @@
+# Hiperparámetros y rutas del entrenamiento. Las rutas son relativas a entrenamiento/.
+# Cambia valores aquí; no hace falta tocar el código del motor.
+
+[modelo]
+repo_id = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"
+carpeta = "modelos/base"
+# "auto": NF4 con bitsandbytes cuando hay CUDA; bf16 sin cuantizar en caso contrario.
+cuantizar_4bit = "auto"
+# "auto": la tabla de embeddings por capa (5,6 GB) se sube a la GPU solo si sobra VRAM;
+# si no, se queda en RAM y se consulta desde CPU en cada paso.
+ple_en_gpu = "auto"
+
+[datos]
+carpetas = ["01_espanol", "02_programacion", "03_razonamiento", "04_frameworks", "05_sistemas"]
+fraccion_validacion = 0.10
+semilla = 1234
+# Filas finales del archivo GRPO verificable que se reservan para la evaluación (no se entrenan).
+filas_grpo_evaluacion = 10
+# La sonda de VRAM prueba estas longitudes (tokens) de mayor a menor y se queda con la primera que cabe.
+longitudes_candidatas = [2816, 2560, 2304, 2048, 1792, 1536, 1280, 1024]
+# Qué hacer con las filas más largas que la longitud elegida: "truncar" o "descartar".
+filas_largas = "truncar"
+
+[lora]
+r = 16
+alpha = 32
+dropout = 0.05
+modulos = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+[entrenamiento]
+epocas = 3
+tasa_aprendizaje = 1.5e-4
+# Fracción de los pasos del optimizador dedicada al calentamiento lineal; después, coseno.
+calentamiento = 0.05
+# Filas por paso del optimizador (acumulación de gradientes; cada fila es un microlote).
+acumulacion = 8
+decaimiento_pesos = 0.0
+norma_max_gradiente = 1.0
+# Cada cuántos pasos del optimizador se guarda un checkpoint reanudable y se mide la validación.
+guardar_cada = 50
+# Tokens por trozo al evaluar la cabeza de 262.144 clases (memoria frente a velocidad).
+trozo_cabeza = 256
+semilla = 1234
+
+[salida]
+carpeta = "salida"
+
+[gguf]
+# Exportación opcional con llama.cpp. No verificada en la máquina donde se escribió el motor.
+activado = false
+etiqueta_llama_cpp = "b11459"
+tipo = "bf16"

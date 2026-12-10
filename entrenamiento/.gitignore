@@ -1,0 +1,16 @@
+# Herramientas y entorno que crea iniciar.py (se regeneran con el propio comando).
+.herramientas/
+.venv/
+
+# Pesos del modelo base y resultados del entrenamiento: demasiado grandes para git.
+modelos/
+salida/
+
+# Clon de llama.cpp para la exportación GGUF opcional.
+llama.cpp/
+
+# Restos de Python.
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/

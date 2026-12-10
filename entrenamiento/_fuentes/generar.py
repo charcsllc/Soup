@@ -19,6 +19,9 @@ Reglas que se comprueban (y que hacen fallar la generación):
     termina en assistant; contenidos no vacíos.
   - Sin bloques <think>...</think> en ningún mensaje: el razonamiento va visible en la
     respuesta (ver GUIA_DE_ESTILO.md §5).
+  - Sin tokens de control de la plantilla de chat del modelo (<bos>, <|turn>, <turn|>,
+    <|think|>...): el tokenizador los convertiría en tokens especiales en mitad del texto y
+    el modelo aprendería a cortar la respuesta ahí.
   - Sin duplicados exactos del primer mensaje de usuario dentro del archivo.
   - Sin marcadores de relleno (TODO/FIXME en mayúsculas, "lorem ipsum", "[inserte") ni
     frases de chatbot ("como modelo de lenguaje", "as an ai").
@@ -47,6 +50,14 @@ PROHIBIDO = (
 RE_PENDIENTE = re.compile(r"\b(TODO|FIXME)\b")
 RE_THINK_OPEN = re.compile(r"<think>")
 RE_THINK_CLOSE = re.compile(r"</think>")
+# Tokens especiales del tokenizador de Gemma 4 / Nemotron 3.5 Bolt (tokenizer.json del modelo).
+# Dentro de un mensaje no son texto: se tokenizan como control y rompen la conversación.
+TOKENS_DE_CONTROL = (
+    "<bos>", "<eos>", "<pad>", "<unk>", "<mask>",
+    "<|turn>", "<turn|>", "<|think|>", "<|channel>", "<channel|>",
+    "<|tool>", "<tool|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>",
+    '<|"|>', "<|image|>", "<|audio|>", "<|video|>",
+)
 
 
 def _es_str_no_vacio(valor: object) -> bool:
@@ -61,6 +72,16 @@ def _validar_think(contenido: str, pos: int, es_ultimo: bool, fila: int) -> list
             "respuesta (el razonamiento va visible en el texto, GUIA_DE_ESTILO.md §5)"
         ]
     return []
+
+
+def _validar_tokens_de_control(texto: str, numero: int) -> list[str]:
+    presentes = [token for token in TOKENS_DE_CONTROL if token in texto]
+    if not presentes:
+        return []
+    return [
+        f"fila {numero}: contiene tokens de control de la plantilla {presentes}; "
+        "descríbelos con palabras o cambia el ejemplo"
+    ]
 
 
 def _validar_chatml(fila: dict, numero: int) -> list[str]:
@@ -97,6 +118,8 @@ def _validar_chatml(fila: dict, numero: int) -> list[str]:
             errores.append(f"fila {numero}: contiene texto prohibido {marca!r}")
     if RE_PENDIENTE.search(bruto):
         errores.append(f"fila {numero}: contiene un marcador TODO/FIXME; el código debe estar completo")
+    contenidos = "\n".join(m.get("content") or "" for m in mensajes if isinstance(m, dict))
+    errores += _validar_tokens_de_control(contenidos, numero)
     return errores
 
 
@@ -110,6 +133,7 @@ def _validar_alpaca(fila: dict, numero: int) -> list[str]:
     salida = fila.get("output") or ""
     if not re.search(r"^#### .*\S\s*$", salida, flags=re.M):
         errores.append(f"fila {numero}: la salida GRPO debe terminar con una línea '#### <respuesta>'")
+    errores += _validar_tokens_de_control(f"{fila.get('instruction') or ''}\n{salida}", numero)
     return errores
 
 
@@ -237,7 +261,9 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 0
     if argv[0] == "--todo":
-        fuentes = sorted(p for p in FUENTES.rglob("*.py") if not p.name.startswith("_") and p.name != "generar.py")
+        # Solo las carpetas de categoría (01_espanol/, 02_programacion/...): los scripts de la raíz
+        # de _fuentes/ no definen ROWS.
+        fuentes = sorted(p for p in FUENTES.glob("[0-9]*/*.py") if not p.name.startswith("_"))
         return max((procesar_fuente(f) for f in fuentes), default=0)
     if argv[0] == "--solo-validar":
         return max((solo_validar(Path(r)) for r in argv[1:]), default=0)

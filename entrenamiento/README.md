@@ -1,226 +1,144 @@
-# Entrenamiento por etapas: Qwen3-8B en una RTX 4060 Laptop (8 GB)
+# entrenamiento/ — ajuste fino de NVIDIA Nemotron 3.5 Bolt E4B en 8 GB de VRAM
 
-Carpeta autocontenida: datasets, configs y el orden en que se entrena. El mapa del repo y
-sus reglas están en `../arquitectura.md`; la forma de cada fila, en `GUIA_DE_ESTILO.md`.
-
-## 1. Modelo elegido y por qué
-
-**Base: `Qwen/Qwen3-8B`** (Apache-2.0, 8.2B parámetros, 32k de contexto nativo, modo
-"thinking" con `<think>…</think>` integrado en su plantilla de chat).
-
-| Criterio | Qwen3-8B | Por qué pesa |
-|---|---|---|
-| Entrenar en 8 GB | Sí, con `stream_layers: true` + NF4 (caché de ~6 GB en RAM; pico de VRAM ~3-5 GB). Un 8B es el tamaño máximo razonable: la inferencia posterior también tiene que caber. | Las medidas del repo: 8B en 4 GB, 14B en 8 GB (`benchmarks/`) |
-| Ejecutar después en 8 GB | GGUF `q4_k_m` ≈ 5,0 GB, `q5_k_m` ≈ 5,8 GB: entran en VRAM con 2-3 GB de margen para contexto (8-16k tokens) | El objetivo no es solo entrenar |
-| Exportable con el llama.cpp que trae Soup | **Sí** (`Qwen3ForCausalLM` está en la lista del pin `b5270`) | Qwen3.5/3.6 **no** lo están |
-| Español | Entrenado en 119 idiomas; español de calidad nativa | Etapa 1 |
-| Código y razonamiento | Entre lo mejor de su tamaño en código; razonamiento con modo thinking | Etapas 2-3 |
-| Soporte en Soup | Recetas `qwen3-8b-sft`, `qwen3-8b-grpo`, `qwen3-8b-tools`; streaming NF4 verificado en Qwen3-8B por un contribuidor | Menos sorpresas |
-
-Alternativas, por si cambian las condiciones:
-
-- **`Qwen/Qwen3.5-9B`**: más nuevo y probablemente más capaz, con 262k de contexto. En Soup se
-  entrena **solo el decodificador de texto** (`modality: text`) y la exportación a GGUF exige un
-  llama.cpp más reciente que el pin de Soup (`--llama-cpp /ruta/a/llama.cpp` nuevo). Es la mejora
-  natural cuando quieras asumir ese paso extra.
-- **`Qwen/Qwen3-4B`**: si prefieres iterar rápido o quieres GRPO residente en 8 GB. Cabe en
-  `q8_0` (≈ 4,3 GB) para inferencia, que conserva más calidad que `q4_k_m`.
-- **`deepseek-ai/DeepSeek-R1-Distill-Llama-8B`** o **`Qwen2.5-Coder-7B-Instruct`**: solo si el
-  objetivo fuera únicamente razonamiento matemático o únicamente código; en español y en uso general
-  Qwen3-8B es mejor.
-
-Lo que un ajuste LoRA de ~1.200 filas puede y no puede hacer: enseña **idioma, voz, estructura
-de respuesta y método de trabajo**; no convierte un 8B en un modelo de frontera. Para ganar
-capacidad real hay que escalar los datos (ver §7).
-
-## 2. Hardware y entorno
-
-- GPU: RTX 4060 Laptop, 8 GB VRAM (Ada, sm_89: bf16 nativo, FP8 posible). RAM del sistema:
-  ~32 GB (la captura muestra 16 GB compartidos, que es la mitad). El caché NF4 de Qwen3-8B ocupa
-  ~6 GB y se bloquea en RAM; sobra.
-- Windows: instala el **wheel CUDA de torch** (el de PyPI es solo CPU; `soup doctor` imprime el
-  comando). Con WDDM un exceso de VRAM no da error: **derrama a RAM y va 10× más lento**; por eso
-  Soup rechaza una config que no cabe en vez de avisar. `soup.yaml` usa `max_length: 2048` con
-  `stream_vram_probe: true` (mide un paso real); si no cabe, baja a 1792. Cierra el navegador y
-  cualquier juego antes de entrenar: cada GB de VRAM libre cuenta.
-- Linux: lo mismo sin las salvedades de WDDM.
+Un solo comando, desde esta carpeta:
 
 ```bash
-python -m venv .venv && source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install "soup-cli[train]"
-# si torch quedó en CPU:  soup doctor  -> copia el pip install que imprime
-soup doctor --config entrenamiento/soup.yaml
+python iniciar.py
 ```
 
-## 3. Qué hay en esta carpeta
+Eso descarga las herramientas, crea el entorno virtual `.venv/` aquí mismo, instala las
+dependencias (PyTorch con CUDA si hay GPU NVIDIA), comprueba el motor con un modelo diminuto,
+descarga el modelo base (≈16 GB), valida los datos, entrena el adaptador LoRA, lo evalúa, lo
+fusiona en un checkpoint estándar de Hugging Face y, si está activado, lo exporta a GGUF.
+Se puede interrumpir en cualquier momento: al volver a ejecutarlo continúa donde se quedó.
 
+Lee `PLAN.md` antes de arrancar: explica qué modelo se entrena de verdad, qué se puede esperar
+del resultado y qué partes no se han podido verificar en una máquina sin GPU.
+
+## Requisitos
+
+- GPU NVIDIA con 8 GB de VRAM o más (el diseño está hecho para una RTX 4060 de portátil) y un
+  driver reciente (`nvidia-smi` debe funcionar). Sin GPU el motor corre en CPU, pero solo tiene
+  sentido para el autotest y los tests.
+- 16 GB de RAM (la tabla de embeddings por capa, 5,6 GB, vive en RAM si no cabe en la GPU).
+- 40 GB de disco libres: 16 GB del modelo base, 16 GB del fusionado, entorno y checkpoints.
+- Python 3.8 o posterior en el sistema solo para lanzar `iniciar.py`; el entrenamiento usa un
+  Python 3.12 propio que `uv` descarga en `.herramientas/python/`.
+- Linux, Windows o macOS. En macOS no hay `bitsandbytes`: el motor entrena en bf16 sin cuantizar
+  y necesita bastante más memoria unificada.
+
+## Qué hay en la carpeta
+
+| Ruta | Qué es |
+|---|---|
+| `iniciar.py` | El único comando. Solo biblioteca estándar. Acepta subórdenes del motor (`python iniciar.py charlar`). |
+| `entrenamiento.toml` | Hiperparámetros y rutas. Es lo único que hay que tocar para cambiar el entrenamiento. |
+| `requirements.txt` | Dependencias con versiones fijadas. |
+| `motor/` | El entrenador: carga en streaming con NF4, PLE en CPU, LoRA, pérdida troceada, checkpoints, fusión, evaluación, chat. |
+| `tests/` | Tests unitarios del motor (CPU, modelo diminuto con el tokenizador real). |
+| `PLAN.md` | Plan, decisiones de diseño, expectativas y estado de verificación. |
+| `GUIA_DE_ESTILO.md` | Reglas de redacción y formato de los datos de entrenamiento. |
+| `_fuentes/` | Fuentes Python (`ROWS = [...]`) de los datasets y `generar.py`, que las valida y convierte a JSONL. |
+| `01_espanol/` … `05_sistemas/` | Los JSONL generados que se entrenan (una mezcla barajada de todas las categorías). |
+| `_replay/` | Reservado para datos de repaso; vacío. |
+| `modelos/`, `salida/`, `.venv/`, `.herramientas/` | Los crea el propio comando; están en `.gitignore`. |
+
+## Qué produce
+
+Todo cae en `salida/`:
+
+- `adaptador/` y `adaptador_mejor/`: el LoRA final y el de menor pérdida de validación.
+- `checkpoints/ultimo/`: adaptador + optimizador + posición; de aquí se reanuda.
+- `evaluacion_antes.json` y `evaluacion_despues.json`: exactitud en 10 problemas verificables
+  (respuesta exacta) con el modelo base y con el afinado; la pérdida de validación queda en
+  `registro.jsonl`.
+- `fusionado/`: checkpoint completo (config, tokenizador, safetensors) con el LoRA integrado,
+  `AVISO_DE_ORIGEN.md` y la licencia. Se carga con `transformers` como cualquier modelo.
+- `gguf/` (opcional): exportación con llama.cpp; se activa en `entrenamiento.toml`.
+
+Para probarlo: `python iniciar.py charlar` (usa el fusionado si existe; si no, base + adaptador).
+
+## Subórdenes del motor
+
+```bash
+python iniciar.py --solo-entorno      # prepara .venv y nada más
+python iniciar.py diagnostico         # GPU, versiones, bitsandbytes
+python iniciar.py autotest            # flujo completo con un modelo diminuto (CPU, < 1 min)
+python iniciar.py validar-datos       # reglas de GUIA_DE_ESTILO + tokens reales por archivo
+python iniciar.py entrenar            # entrena o reanuda
+python iniciar.py evaluar             # pérdida de validación + verificables con el mejor adaptador
+python iniciar.py fusionar            # fusiona el mejor adaptador en una copia del base
+python iniciar.py gguf                # exporta el fusionado (si [gguf].activado = true)
+python iniciar.py charlar [--base]    # chat por consola
 ```
-entrenamiento/
-  README.md                 este archivo
-  GUIA_DE_ESTILO.md         cómo se escribe cada fila (voz, idioma, formato, proporciones)
-  soup.yaml                 config SFT por etapa (Qwen3-8B, streaming NF4)
-  soup_grpo.yaml            opcional: refuerzo GRPO con problemas verificables
-  _fuentes/                 fuentes .py (ROWS = [...]) + generar.py (convierte a JSONL y valida)
-                            + eval_desde_grpo.py (tareas de evaluación verificables)
-                            + contar_tokens.py (tokens reales con la plantilla de Qwen3)
-  01_espanol/*.jsonl        etapa 1 · 4 archivos
-  02_programacion/*.jsonl   etapa 2 · 12 archivos (fundamentos + 11 lenguajes/familias)
-  03_razonamiento/*.jsonl   etapa 3 · 4 archivos SFT + 1 GRPO (alpaca con `#### respuesta`)
-  04_frameworks/*.jsonl     etapa 4 · 18 archivos (React, Next.js, Axios/tRPC/GraphQL, Axum…)
+
+Dentro del entorno, lo mismo es `python -m motor <orden>`. Para reentrenar desde cero, borra
+`salida/` (o solo `salida/checkpoints/` y `salida/adaptador/` para conservar las evaluaciones).
+
+## Cómo está hecho el entrenamiento (resumen; detalle en PLAN.md)
+
+- Base: `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` (gemma4, 42 capas, vocabulario 262.144,
+  embeddings por capa de 2,8 B parámetros, torres de visión y audio que no se usan).
+- Las 42 capas se cuantizan a NF4 al cargarlas (≈2 GB); los embeddings y la cabeza (atados)
+  van en bf16 a la GPU; la tabla PLE se queda en RAM y se consulta desde CPU; las torres
+  multimodales se quedan en CPU congeladas.
+- LoRA r=16 sobre `q,k,v,o,gate,up,down` de las capas (≈36 M parámetros).
+- Pérdida solo sobre los tokens del asistente y su `<turn|>` de cierre; la cabeza de 262.144
+  clases se evalúa por trozos con gradientes exactos.
+- Una sonda real de VRAM elige la longitud máxima (2816 → … → 1024) e imprime la ETA.
+- 3 épocas de una mezcla barajada de todas las categorías; 10 % de validación por archivo; las 10
+  últimas filas del GRPO verificable quedan fuera del entrenamiento para medir antes/después.
+- Fusión sin cargar el modelo: se copian los safetensors y se parchean en sitio los tensores
+  afectados.
+
+## Datos
+
+Las fuentes viven en `_fuentes/<categoria>/<nombre>.py` con `ROWS = [...]`; `generar.py` las
+valida (formato, alternancia de turnos, sin `<think>`, sin tokens de control, sin relleno, mínimo
+de filas) y escribe el JSONL espejo en `<categoria>/<nombre>.jsonl`:
+
+```bash
+python3 -I _fuentes/generar.py --todo                       # regenera y valida todo
+python3 -I _fuentes/generar.py _fuentes/02_programacion/02_python.py
+python iniciar.py validar-datos                             # además mide tokens con el tokenizador real
 ```
 
-Los `.jsonl` son los que lee Soup (`format: chatml`, auto-detectado). Las fuentes `.py` son más
-cómodas de editar a mano; tras cambiarlas: `python3 -I entrenamiento/_fuentes/generar.py --todo`.
+Estado de las categorías (el contenido previsto de cada archivo está en `GUIA_DE_ESTILO.md` §7):
 
-## 4. Orden de entrenamiento
-
-| Etapa | Archivos (en orden) | Filas | Enseña |
+| Categoría | Archivos | Filas | Estado |
 |---|---|---|---|
-| 1 Español | `01_espanol/01…04` | 120 | gramática, registros, redacción, español técnico y traducción |
-| 2 Programación | `02_programacion/01…12` | 360 | fundamentos, Python, JS, TS, Rust, Go, Java/Kotlin, C/C++, C#, SQL, shell, otros |
-| 3 Razonamiento | `03_razonamiento/01…04` (SFT), luego `05` (GRPO, opcional) | 120 + 40 | lógica y matemáticas, revisión de código, debugging sistemático, diseño |
-| 4 Frameworks | `04_frameworks/01…18` | 540 | React, Next.js, Vue/Nuxt/Svelte/Solid, Angular, Node, FastAPI/Django/Flask, Axum/tokio, Go web, Spring/Ktor, ASP.NET, móvil, datos/ML, infra, CSS/Tailwind, ORMs, testing, Axios/fetch/tRPC/GraphQL, Astro/HTMX/Qwik/Tauri… |
+| `01_espanol` | 4 | 120 | completo |
+| `02_programacion` | 12 | 360 | completo |
+| `03_razonamiento` | 4 + GRPO | 120 + 40 | completo (30 GRPO se entrenan, 10 se evalúan) |
+| `04_frameworks` | 18 | 540 | completo |
+| `05_sistemas` | 12 | 240 | completo (20 filas por archivo; 1 multiturno y 1 en inglés por archivo) |
 
-Total: **39 archivos, 1.180 filas** (≈ 4,8 M caracteres; ~1.100 tokens de mediana por fila).
+Total: 1420 filas, ≈1,69 M tokens con el tokenizador real (mediana 1138 tokens por fila, máximo
+3546). Las filas que superen la longitud que elija la sonda de VRAM se tratan según
+`filas_largas` en `entrenamiento.toml` (`truncar` por defecto).
 
-**Cómo se encadenan las etapas.** Soup no tiene un campo para *continuar* un adapter LoRA, y
-`--resume` reanuda también el optimizador y el contador de pasos, así que no sirve para cambiar de
-dataset. Hay dos formas correctas de que el modelo acumule lo aprendido, y una que **no** funciona:
+Las filas se escriben con el método a la vista (sin bloques de pensamiento), en español, con
+código completo y verificable, y la seguridad se trata solo desde el lado defensivo.
 
-- **No funciona:** entrenar un adapter nuevo sobre `Qwen/Qwen3-8B` con cada archivo. El adapter final
-  solo sabría el último archivo (más el pequeño `replay`).
-- **Recomendado, por etapa (4 entrenamientos):** cada etapa entrena con la **lista** de sus archivos y,
-  al terminar, fusionas el adapter en el modelo. Ese modelo fusionado es la `base` de la etapa
-  siguiente. Cuatro fusiones, pocos GB de disco y suficientes pasos de optimización por run.
-- **Archivo a archivo (lo que pediste):** igual que lo anterior pero con un archivo por run y una
-  fusión tras cada uno. Funciona, pero son 39 fusiones (~16 GB de disco y ~10-15 min cada una) y
-  39 cachés NF4 nuevas en `~/.soup/layer-stream` (~6 GB cada una; borra la anterior). Úsalo si
-  quieres observar el efecto de cada archivo; si no, entrena por etapa.
-
-En ambos modos, a partir de la etapa 2 añade `data.replay` (rehearsal) con una muestra de lo ya
-entrenado: evita que lo nuevo borre lo anterior.
-
-## 5. Ciclo de entrenamiento
+## Tests y verificación
 
 ```bash
-# 0) Cuenta los tokens reales (necesita transformers) y valida con Soup
-python entrenamiento/_fuentes/contar_tokens.py --max-length 2048
-soup data validate entrenamiento/02_programacion/02_python.jsonl
-soup data doctor   entrenamiento/02_programacion/02_python.jsonl --model Qwen/Qwen3-8B   # plantilla + máscara
+.venv/bin/python -m pytest tests/        # 63 tests, ~30 s en CPU
+.venv/bin/python -m motor autotest       # flujo completo con el modelo diminuto
+.venv/bin/ruff check motor/ tests/ iniciar.py
 ```
 
-**Modo por etapa (recomendado).** En `entrenamiento/soup.yaml`, para la etapa 2 por ejemplo:
+Verificado en una máquina sin GPU: `iniciar.py` desde cero (descarga de uv con suma SHA-256,
+Python 3.12 gestionado, `.venv`, dependencias), carga en streaming equivalente al wrapper de
+`transformers` (diferencia de logits 0,0), NF4 en CPU, gradientes exactos de la pérdida troceada,
+checkpoint y reanudación, fusión equivalente a base + adaptador, generación. No verificado por
+falta de GPU: pico de VRAM real, velocidad, descarga de 16 GB y exportación GGUF; el motor informa
+de cada una de esas cosas en la primera ejecución real y falla pronto con un mensaje accionable si
+algo no cabe.
 
-```yaml
-base: ./modelos/etapa_1            # etapa 1: Qwen/Qwen3-8B
-data:
-  train:                           # todos los archivos de la etapa, en orden
-    - ./entrenamiento/02_programacion/01_fundamentos_algoritmos.jsonl
-    - ./entrenamiento/02_programacion/02_python.jsonl
-    # … hasta 12_otros_lenguajes.jsonl
-  interleave: {strategy: concat}
-  replay: ./entrenamiento/_replay/acumulado.jsonl    # desde la etapa 2
-  replay_ratio: 0.2
-output: ./runs/etapa_2
-```
+## Licencia del modelo
 
-```bash
-# Acumulado de rehearsal con lo ya entrenado (antes de la etapa 2: la etapa 1)
-soup data merge entrenamiento/01_espanol/*.jsonl --output entrenamiento/_replay/acumulado.jsonl --shuffle
-
-soup train --config entrenamiento/soup.yaml --dry-run    # valida, estima VRAM y tok/s
-soup train --config entrenamiento/soup.yaml
-
-# Revisar y probar
-soup runs ; soup why ; soup rewind
-soup chat --model ./runs/etapa_2
-
-# Fusionar: este modelo es la base de la etapa siguiente
-soup merge --adapter ./runs/etapa_2 --output ./modelos/etapa_2 --dtype bfloat16
-```
-
-Para la etapa 3 regenera el acumulado con las etapas 1 y 2
-(`soup data merge entrenamiento/01_espanol/*.jsonl entrenamiento/02_programacion/*.jsonl …`).
-El archivo GRPO (`03_razonamiento/05_grpo_verificable.jsonl`) es alpaca: no lo metas en la lista
-SFT ni en el acumulado; va con `soup_grpo.yaml`.
-
-**Modo archivo a archivo.** Mismo ciclo con `data.train` apuntando a un solo archivo y
-`gradient_accumulation_steps: 4` (con 27 filas de entrenamiento, 16 dejaría ~2 pasos por época).
-Tras cada archivo: `soup merge` → `base:` del siguiente, y borra el modelo fusionado y la caché NF4
-anteriores (`~/.soup/layer-stream/<hash>`) para no llenar el disco.
-
-**Tiempo orientativo.** La etapa 4 procesa ~1,6 M tokens (486 filas × ~1.100 tokens × 3 épocas).
-El pre-flight de `soup train` imprime una previsión de tok/s medida en tu tarjeta; úsala para
-calcular la duración real antes de lanzar.
-
-## 6. Fusionar, exportar y ejecutar
-
-```bash
-# Fusiona el adapter de la última etapa (bf16, ~16 GB en disco)
-soup merge --adapter ./runs/etapa_4 --output ./modelos/final --dtype bfloat16
-
-# Compila el cuantizador de llama.cpp una sola vez (Soup clona el pin b5270 en ~/.soup/llama.cpp)
-soup export --model ./modelos/final --format gguf --quant f16 --output ./modelos/final.f16.gguf   # primer uso: clona
-cd ~/.soup/llama.cpp && cmake -B build -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF -DCMAKE_BUILD_TYPE=Release \
-  && cmake --build build --config Release --target llama-quantize -j 4 && cd -
-
-# GGUF cuantizado y despliegue en Ollama en un paso
-soup export --model ./modelos/final --format gguf --quant q4_k_m --deploy ollama --deploy-name qwen3-8b-mio
-ollama run qwen3-8b-mio
-
-# Alternativa sin Ollama: servidor OpenAI-compatible desde el adapter (sin fusionar)
-soup serve --model ./runs/etapa_4 --port 8000
-```
-
-**Medir antes y después.** `soup eval custom` puntúa un modelo sobre tareas `{"prompt", "expected",
-"scoring"}`. El conversor incluido crea tareas verificables a partir del set GRPO:
-
-```bash
-python3 -I entrenamiento/_fuentes/eval_desde_grpo.py --ultimas 10      # -> entrenamiento/eval/razonamiento_verificable.jsonl
-huggingface-cli download Qwen/Qwen3-8B --local-dir ./modelos/qwen3-8b-base   # eval custom necesita una carpeta local
-soup eval custom --model ./modelos/qwen3-8b-base --tasks entrenamiento/eval/razonamiento_verificable.jsonl   # base
-soup eval custom --model ./runs/etapa_4     --tasks entrenamiento/eval/razonamiento_verificable.jsonl   # tu adapter
-# Pérdida por cuantización (ambos lados cargables con transformers, p. ej. bf16 frente a BNB 4-bit):
-soup merge --adapter ./runs/etapa_4 --output ./modelos/final_4bit --save-format 4bit
-soup eval quant-check --before ./modelos/final --after ./modelos/final_4bit --tasks entrenamiento/eval/razonamiento_verificable.jsonl
-```
-
-`quant-check` compara modelos que carga transformers; para el GGUF, prueba en Ollama con las
-mismas preguntas. Si entrenas la etapa GRPO con el archivo completo, evalúa antes de hacerlo
-(esas 10 filas también están en su entrenamiento).
-
-Tamaños orientativos para Qwen3-8B: `q4_k_m` ≈ 5,0 GB (cabe con contexto largo), `q5_k_m` ≈ 5,8 GB
-(mejor calidad, todavía cabe), `q8_0` ≈ 8,7 GB (no cabe entero en 8 GB; Ollama lo partiría entre
-GPU y CPU). Para apagar el modo thinking en inferencia, Qwen3 acepta `/no_think` en el prompt o
-`enable_thinking=false` en la plantilla.
-
-## 7. Escalar los datos (cuando quieras más que forma y estilo)
-
-Soup trae todo lo necesario para multiplicar estos archivos sin perder el estilo:
-
-```bash
-# Síntesis guiada por tus propias filas como semilla (Anthropic, Ollama local o vLLM)
-soup data generate --prompt "Preguntas y respuestas de un ingeniero senior sobre Rust async" \
-  --seed entrenamiento/02_programacion/05_rust.jsonl --count 300 --format chatml \
-  --provider anthropic --quality-pipeline -o entrenamiento/_ampliado/rust_sintetico.jsonl
-soup data dedup entrenamiento/_ampliado/rust_sintetico.jsonl --threshold 0.8
-soup data score --input entrenamiento/_ampliado/rust_sintetico.jsonl
-soup data merge entrenamiento/02_programacion/05_rust.jsonl entrenamiento/_ampliado/rust_sintetico.jsonl -o rust_total.jsonl --shuffle
-```
-
-Referencia de volumen (de `examples/data/README.md`): un formato o estilo → cientos de filas; una
-tarea que el modelo ya medio sabe → miles; hechos nuevos → mejor RAG que fine-tuning.
-
-## 8. Problemas frecuentes
-
-- **El pre-flight rechaza la config**: baja `data.max_length` (2048 → 1792 → 1536) o usa
-  `lora.r: 8` (libera ~0,35 GB); `batch_size` ya es 1. Comprueba con `contar_tokens.py` cuántas
-  filas truncarías. `--allow-oom-attempt` solo si entiendes el derrame de WDDM.
-- **`could not page-lock`**: cierra programas que usen mucha RAM; Soup cae a RAM paginable (más
-  lento) o a NVMe (`stream_source: disk`).
-- **`Tokenizer has no chat_template`**: no debería pasar con Qwen3; si cargas otro base, añade
-  `data.chat_template: chatml`.
-- **GGUF falla al cuantizar**: falta compilar `llama-quantize` (paso de §6) o la arquitectura no
-  está en el pin (`--llama-cpp` a un checkout nuevo).
-- **El modelo responde en inglés**: añade el `system` de la guía en inferencia o sube el peso
-  de la etapa 1 en el `replay`.
+OpenMDW-1.1 (permisiva). Al redistribuir el modelo afinado hay que conservar el texto de la
+licencia y los avisos de origen; la fusión copia la licencia del base y añade `AVISO_DE_ORIGEN.md`.
+Los archivos de configuración de Soup para Qwen3-8B que había antes en esta carpeta siguen en el
+historial de git (commit `cd57b4b6`).
