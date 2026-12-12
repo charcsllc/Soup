@@ -2,7 +2,8 @@
 
 Además de las propiedades generales (determinismo, formato, validador), varias familias se comprueban
 con un cálculo independiente del generador: ejecutar el código del enunciado, `ipaddress`, `struct`,
-`re.findall`, `datetime`, una simulación de caché con `OrderedDict` o el algoritmo de Luhn.
+`re.findall`, `datetime`, `sqlite3`, `json`, la shell real (si hay una disponible), una simulación de
+caché con `OrderedDict` o el algoritmo de Luhn.
 """
 
 from __future__ import annotations
@@ -12,8 +13,13 @@ import datetime as dt
 import importlib.util
 import io
 import ipaddress
+import json
+import os
 import re
+import shutil
+import sqlite3
 import struct
+import subprocess
 from collections import Counter, OrderedDict
 from pathlib import Path
 
@@ -21,9 +27,11 @@ import pytest
 
 RAIZ = Path(__file__).resolve().parent.parent
 CARPETA = RAIZ / "_fuentes" / "03_razonamiento"
-N_PRUEBA = 480
+FUENTE_06 = CARPETA / "06_grpo_ingenieria_generado.py"
+N_PRUEBA = int(re.search(r"^N_FILAS = (\d+)$", FUENTE_06.read_text(encoding="utf-8"), re.M).group(1))
 SEMILLA = 20261212
 RE_BLOQUE = re.compile(r"```(?:python|c)?\n(.*?)\n```", re.S)
+ORDENES_SHELL = ("bash", "grep", "awk", "sort", "uniq", "cut", "wc", "head")
 
 
 def _cargar(ruta: Path):
@@ -231,9 +239,122 @@ def test_permisos_octal_y_rwx_son_inversos(problemas):
             assert problema.respuesta == esperado
 
 
+def test_sql_coincide_con_sqlite(problemas):
+    for problema in _de_familia(problemas, "sql_ejecutado"):
+        script, consulta = re.findall(r"```sql\n(.*?)\n```", problema.instruccion, re.S)
+        conexion = sqlite3.connect(":memory:")
+        conexion.executescript(script)
+        filas_sql = conexion.execute(consulta).fetchall()
+        conexion.close()
+        if "RANK()" in consulta:
+            objetivo = int(re.search(r"id = (\d+)", problema.instruccion).group(1))
+            valor = next(r for i, r in filas_sql if i == objetivo)
+        elif "GROUP BY" in consulta:
+            valor = len(filas_sql)
+        else:
+            valor = filas_sql[0][0]
+        if isinstance(valor, float):
+            assert abs(valor - float(problema.respuesta)) < 0.006
+        else:
+            assert str(valor) == problema.respuesta
+
+
+def test_json_coincide_con_json_loads(problemas):
+    for problema in _de_familia(problemas, "json_datos"):
+        documento = re.search(r"```json\n(.*?)\n```", problema.instruccion, re.S).group(1)
+        expresion = re.search(r"`([^`\n]+)`(?: return)?\?$", problema.instruccion.strip()).group(1)
+        assert str(eval(expresion, {"datos": json.loads(documento)})) == problema.respuesta
+
+
+@pytest.mark.skipif(not all(shutil.which(orden) for orden in ORDENES_SHELL), reason="hace falta una shell POSIX")
+def test_shell_coincide_con_la_shell_real(problemas, tmp_path):
+    for indice, problema in enumerate(_de_familia(problemas, "shell_pipeline")):
+        contenido = re.search(r"```text\n(.*?)\n```", problema.instruccion, re.S).group(1)
+        orden = re.search(r"```bash\n(.*?)\n```", problema.instruccion, re.S).group(1)
+        archivo = re.search(r"`([a-z]+\.[a-z]+)`", problema.instruccion).group(1)
+        carpeta = tmp_path / str(indice)
+        carpeta.mkdir()
+        (carpeta / archivo).write_text(contenido + "\n", encoding="utf-8")
+        entorno = {"PATH": os.environ["PATH"], "LC_ALL": "C"}
+        resultado = subprocess.run(["bash", "-c", orden], cwd=carpeta, capture_output=True, text=True, env=entorno)
+        salida = resultado.stdout.strip()
+        if "uniq -c" in orden:
+            assert salida.split()[-1] == problema.respuesta, (orden, salida)
+        else:
+            assert salida == problema.respuesta, (orden, salida)
+
+
+def test_endianness_coincide_con_struct(problemas):
+    for problema in _de_familia(problemas, "endianness"):
+        texto = problema.instruccion
+        little = "little" in texto
+        if "bswap32" in texto:
+            valor = int(re.search(r"bswap32\(0x([0-9a-f]{8})\)", texto).group(1), 16)
+            assert problema.respuesta == format(struct.unpack("<I", struct.pack(">I", valor))[0], "08x")
+        elif "int16" in texto:
+            octetos = bytes.fromhex("".join(re.search(r"(?:son|are) ([0-9a-f]{2}) ([0-9a-f]{2})", texto).groups()))
+            assert problema.respuesta == str(struct.unpack("<h", octetos)[0])
+        elif "crecientes" in texto or "increasing" in texto:
+            octetos = bytes.fromhex("".join(re.search(r": ((?:[0-9a-f]{2} ){3}[0-9a-f]{2})\.", texto).group(1).split()))
+            assert problema.respuesta == str(struct.unpack("<I" if little else ">I", octetos)[0])
+        else:
+            valor = int(re.search(r"(?:valor|value) 0x([0-9a-f]{8})", texto).group(1), 16)
+            base, destino = (int(x, 16) for x in re.findall(r"(?:dirección|address) 0x([0-9a-f]{8})", texto)[:2])
+            assert problema.respuesta == format(struct.pack("<I" if little else ">I", valor)[destino - base], "02x")
+
+
+def test_ipv6_coincide_con_ipaddress(problemas):
+    comprobados = 0
+    for problema in _de_familia(problemas, "ipv6"):
+        texto = problema.instruccion
+        if "/64" in texto and ("subredes" in texto or "subnets" in texto):
+            prefijo = int(re.search(r"/(\d+)[ ?]", texto.replace("/64", "")).group(1))
+            assert int(problema.respuesta) == 2 ** (64 - prefijo)
+        elif "EUI-64" in texto:
+            mac = bytearray.fromhex(re.search(r"((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\.", texto).group(1).replace(":", ""))
+            eui = bytes([mac[0] ^ 0x02]) + bytes(mac[1:3]) + b"\xff\xfe" + bytes(mac[3:])
+            assert problema.respuesta == ":".join(eui.hex()[i : i + 4] for i in range(0, 16, 4))
+        elif "/" in texto:
+            red = re.search(r"([0-9a-f:]+)/(\d+)", texto).group(0)
+            assert problema.respuesta == ipaddress.IPv6Network(red, strict=False).network_address.compressed
+        elif "Expande" in texto or "Expand" in texto:
+            direccion = re.search(r"IPv6 (?:address )?([0-9a-f:]+) (?:a su|to its)", texto).group(1)
+            assert problema.respuesta == ipaddress.IPv6Address(direccion).exploded
+        else:
+            direccion = re.search(r"[0-9a-f]{4}(?::[0-9a-f]{4}){7}", texto).group(0)
+            assert problema.respuesta == ipaddress.IPv6Address(direccion).compressed
+        comprobados += 1
+    assert comprobados >= 5
+
+
+def test_tiempo_unix_coincide_con_datetime(problemas):
+    comprobados = 0
+    for problema in _de_familia(problemas, "zonas_horarias"):
+        marcas = [int(m) for m in re.findall(r"\b(1\d{9})\b", problema.instruccion)]
+        if len(marcas) == 1:
+            momento = dt.datetime.fromtimestamp(marcas[0], tz=dt.timezone.utc)
+            pide_hora = "HH:MM:SS" in problema.instruccion
+            assert problema.respuesta == (momento.strftime("%H:%M:%S") if pide_hora else momento.date().isoformat())
+            comprobados += 1
+        elif len(marcas) == 2:
+            assert float(problema.respuesta) == (marcas[1] - marcas[0]) / 3600
+            comprobados += 1
+    assert comprobados >= 3
+
+
+def test_cron_coincide_con_casos_conocidos(generador):
+    semana = generador._ejecuciones_semana  # noqa: SLF001 - el test ejercita el ayudante del propio módulo
+    assert [len(v) for v in semana("*/15 * * * *").values()] == [96] * 7
+    assert [len(v) for v in semana("0 */6 * * *").values()] == [4] * 7
+    assert [len(v) for v in semana("30 9 * * 1-5").values()] == [1, 1, 1, 1, 1, 0, 0]
+    assert semana("30 9 * * 1-5")[0] == [(9, 30)]
+    assert [len(v) for v in semana("0 12 * * 0").values()] == [0, 0, 0, 0, 0, 0, 1]
+    assert semana("0 12 * * 7") == semana("0 12 * * 0")
+    assert [len(v) for v in semana("0,30 8-10 * * 1,3,5").values()] == [6, 0, 6, 0, 6, 0, 0]
+
+
 def test_la_fuente_06_reproduce_el_generador(validador, filas):
-    fuente = CARPETA / "06_grpo_ingenieria_generado.py"
-    rows = validador.cargar_fuente(fuente)
+    rows = validador.cargar_fuente(FUENTE_06)
     assert len(rows) == N_PRUEBA
     assert rows == filas
     assert validador.validar_filas(rows, es_grpo=True) == []

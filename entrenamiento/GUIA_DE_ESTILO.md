@@ -129,12 +129,17 @@ arquitectura limpia aplicadas (no de catecismo), diseño de APIs, esquemas de da
 escalado, migraciones. `05` GRPO: 40 problemas verificables de matemáticas/lógica/
 programación (salida numérica o corta) con solución paso a paso y línea final
 `#### <respuesta>`; respuestas no ambiguas (un número, una palabra, una expresión). `06` GRPO
-generado por código (`_generador_ingenieria.py`, 480 filas): problemas de ingeniería con
-respuesta comprobable, repartidos entre 33 familias (bases, bits, desbordamientos, trazas,
-structs, fechas, permisos, CIDR, capacidad, Little/Amdahl, SQL, regex, división, semver, cachés,
-planificación, grafos, BST, checksums, memoria, electrónica, microcontroladores, UTF-8/Base64,
-lógica, hash, recursión, red, disponibilidad); la solución la calcula el código y la verifica
-por un segundo camino, con un 12 % de filas en inglés. Se amplía con familias nuevas, no con filas.
+generado por código (`_generador_ingenieria.py`, 3000 filas): problemas de ingeniería con
+respuesta comprobable, repartidos entre 68 familias (bases, bits, desbordamientos, endianness,
+registros, punto fijo, IEEE 754, trazas, bucles, recursión, ordenación, montículos, RPN,
+programación dinámica, cadenas, conjuntos, JSON, structs, paginación, mapas de memoria, cachés,
+planificación, fechas, zonas horarias, tiempo Unix, cron, permisos, shell, CIDR, IPv6, red, cachés
+HTTP, SQL en SQLite, regex, semver, capacidad, Little/Amdahl, tiempo de CPU, E/S y RAID,
+limitadores de tasa, backoff, quórums, disponibilidad, costes de nube, combinatoria, probabilidad,
+estadística, modular, matrices, entropía, compresión, electrónica, baterías, microcontroladores,
+lógica digital, multimedia, métricas de ML, redes neuronales y memoria de LLM); la solución la
+calcula el código y la verifica por un segundo camino, con un 11 % de filas en inglés. Se amplía
+con familias nuevas, no con filas.
 
 **04_frameworks**: por archivo, los frameworks que nombra el archivo. Cubre: estructura de
 proyecto, estado/datos, enrutado, formularios y validación, acceso a datos, autenticación,

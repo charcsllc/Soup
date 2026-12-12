@@ -23,12 +23,17 @@ resolverlas en ese caso.
 
 import contextlib
 import datetime as dt
+import heapq
 import io
 import ipaddress
 import itertools
+import json
 import math
 import random
 import re
+import sqlite3
+import struct
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
@@ -145,6 +150,27 @@ def exacto(valor: Fraction | int) -> str | None:
 def _num(valor: Fraction | int) -> str:
     """Para mostrar en los pasos: el valor exacto si termina en seis cifras, si no redondeado a seis."""
     return exacto(valor) or redondear(valor, 6)
+
+
+def _decimal_finito(valor: Fraction | int) -> str | None:
+    """Expansión decimal exacta, con todas sus cifras, si es finita (denominador 2^a·5^b); si no, None."""
+    valor = Fraction(valor)
+    denominador = valor.denominator
+    doses = cincos = 0
+    while denominador % 2 == 0:
+        denominador //= 2
+        doses += 1
+    while denominador % 5 == 0:
+        denominador //= 5
+        cincos += 1
+    if denominador != 1:
+        return None
+    cifras = max(doses, cincos)
+    return _formatear_escalado(int(valor * 10**cifras), cifras)
+
+
+def _hex32(valor: int) -> str:
+    return f"0x{valor & 0xFFFFFFFF:08x}"
 
 
 def _binario(n: int, bits: int) -> str:
@@ -4054,6 +4080,2672 @@ def disponibilidad(rng: random.Random, idioma: str) -> Problema | None:
     return Problema(instruccion, pasos, str(respuesta), "disponibilidad")
 
 
+# --- 34. SQL ejecutado de verdad en SQLite ---------------------------------------------------------
+
+CLIENTES_SQL = ("ana", "luis", "marta", "pedro", "sofia", "diego", "carla", "hugo")
+PRODUCTOS_SQL = ("teclado", "raton", "monitor", "cable", "dock", "webcam")
+ESTADOS_SQL = ("pagado", "pendiente", "cancelado")
+ESQUEMA_SQL = (
+    "CREATE TABLE pedidos (id INTEGER PRIMARY KEY, cliente TEXT, producto TEXT, cantidad INTEGER, "
+    "precio INTEGER, estado TEXT, descuento INTEGER);"
+)
+
+
+def _literal_sql(valor) -> str:
+    if valor is None:
+        return "NULL"
+    return str(valor) if isinstance(valor, int) else f"'{valor}'"
+
+
+def _consultar(script: str, consulta: str) -> list[tuple]:
+    conexion = sqlite3.connect(":memory:")
+    try:
+        conexion.executescript(script)
+        return conexion.execute(consulta).fetchall()
+    finally:
+        conexion.close()
+
+
+def sql_ejecutado(rng: random.Random, idioma: str) -> Problema | None:
+    filas = []
+    for i in range(1, rng.randint(6, 9) + 1):
+        estado = rng.choice(ESTADOS_SQL) if rng.random() < 0.8 else None
+        descuento = rng.choice((5, 10, 15, 20)) if rng.random() < 0.4 else None
+        filas.append((i, rng.choice(CLIENTES_SQL[:5]), rng.choice(PRODUCTOS_SQL[:4]), rng.randint(1, 5),
+                      rng.choice((10, 15, 20, 25, 40, 60, 80, 120)), estado, descuento))
+    if all(f[5] is not None for f in filas):
+        i = rng.randrange(len(filas))
+        filas[i] = filas[i][:5] + (None, filas[i][6])
+    script = ESQUEMA_SQL + "\n" + "\n".join(f"INSERT INTO pedidos VALUES ({', '.join(_literal_sql(v) for v in f)});" for f in filas)
+    importe = {f[0]: f[3] * f[4] for f in filas}
+    modo = rng.choice(("suma_pagados", "grupos", "count_null", "avg", "top", "subconsulta", "distinct_null", "rank", "coalesce"))
+    pregunta = t(idioma, "¿Qué valor devuelve esta consulta?", "What value does this query return?")
+    if modo == "suma_pagados":
+        consulta = "SELECT SUM(cantidad * precio) FROM pedidos WHERE estado = 'pagado';"
+        pagados = [f for f in filas if f[5] == "pagado"]
+        if not pagados:
+            return None
+        esperado = sum(importe[f[0]] for f in pagados)
+        lineas = [f"id {f[0]}: {f[3]} × {f[4]} = {importe[f[0]]}" for f in pagados]
+        regla = t(idioma, "Solo entran las filas con estado = 'pagado' (los NULL no igualan a nada); de cada una se suma cantidad × precio.", "Only rows with estado = 'pagado' qualify (NULL equals nothing); cantidad × precio is added for each.")
+        cierre = f"{' + '.join(str(importe[f[0]]) for f in pagados)} = {esperado}"
+    elif modo == "grupos":
+        consulta = "SELECT cliente, COUNT(*) FROM pedidos GROUP BY cliente HAVING COUNT(*) >= 2;"
+        pregunta = t(idioma, "¿Cuántas filas devuelve esta consulta?", "How many rows does this query return?")
+        conteo: dict[str, int] = {}
+        for f in filas:
+            conteo[f[1]] = conteo.get(f[1], 0) + 1
+        esperado = sum(1 for n in conteo.values() if n >= 2)
+        lineas = [f"{c}: {n} pedido(s)" + (" ✓" if n >= 2 else "") for c, n in sorted(conteo.items())]
+        regla = t(idioma, "GROUP BY forma un grupo por cliente y HAVING se queda con los grupos de dos o más pedidos; el resultado tiene una fila por grupo superviviente.", "GROUP BY forms one group per customer and HAVING keeps groups with two or more orders; the result has one row per surviving group.")
+        cierre = t(idioma, f"grupos que cumplen: {esperado}", f"qualifying groups: {esperado}")
+    elif modo == "count_null":
+        consulta = "SELECT COUNT(descuento) FROM pedidos;"
+        esperado = sum(1 for f in filas if f[6] is not None)
+        lineas = [f"id {f[0]}: descuento = {_literal_sql(f[6])}" for f in filas]
+        regla = t(idioma, "COUNT(columna) cuenta solo los valores no NULL, a diferencia de COUNT(*), que cuenta filas.", "COUNT(column) counts only non-NULL values, unlike COUNT(*), which counts rows.")
+        cierre = t(idioma, f"{esperado} filas con descuento no NULL (COUNT(*) habría dado {len(filas)})", f"{esperado} rows with a non-NULL discount (COUNT(*) would have given {len(filas)})")
+    elif modo == "avg":
+        producto = rng.choice([f[2] for f in filas])
+        seleccion = [f for f in filas if f[2] == producto]
+        media = Fraction(sum(f[4] for f in seleccion), len(seleccion))
+        consulta = f"SELECT AVG(precio) FROM pedidos WHERE producto = '{producto}';"
+        texto = exacto(media)
+        if texto is None or len(texto.split(".")[-1]) > 2 and "." in texto:
+            texto = redondeo_seguro(media, 2)
+            if texto is None:
+                return None
+            pregunta = t(idioma, "¿Qué valor devuelve esta consulta? Redondea a dos decimales.", "What value does this query return? Round to two decimals.")
+        esperado = texto
+        lineas = [f"id {f[0]}: precio {f[4]}" for f in seleccion]
+        regla = t(idioma, f"AVG promedia el precio de las filas con producto = '{producto}' ({len(seleccion)} filas).", f"AVG averages precio over the rows with producto = '{producto}' ({len(seleccion)} rows).")
+        cierre = f"({' + '.join(str(f[4]) for f in seleccion)}) / {len(seleccion)} = {sum(f[4] for f in seleccion)} / {len(seleccion)} ≈ {texto}"
+    elif modo == "top":
+        consulta = "SELECT cliente FROM pedidos ORDER BY cantidad * precio DESC LIMIT 1;"
+        mayor = max(importe.values())
+        if sum(1 for v in importe.values() if v == mayor) != 1:
+            return None
+        ganador = next(f for f in filas if importe[f[0]] == mayor)
+        esperado = ganador[1]
+        lineas = [f"id {f[0]} ({f[1]}): {f[3]} × {f[4]} = {importe[f[0]]}" for f in filas]
+        regla = t(idioma, "Calculo cantidad × precio por fila, ordeno de mayor a menor y LIMIT 1 deja solo la primera.", "I compute cantidad × precio per row, sort from highest to lowest and LIMIT 1 keeps only the first.")
+        cierre = t(idioma, f"el mayor importe es {mayor} (id {ganador[0]}), cliente {esperado}", f"the largest amount is {mayor} (id {ganador[0]}), customer {esperado}")
+    elif modo == "subconsulta":
+        consulta = "SELECT COUNT(*) FROM pedidos WHERE precio > (SELECT AVG(precio) FROM pedidos);"
+        media = Fraction(sum(f[4] for f in filas), len(filas))
+        esperado = sum(1 for f in filas if f[4] > media)
+        lineas = [f"id {f[0]}: precio {f[4]}" + (" ✓" if f[4] > media else "") for f in filas]
+        regla = t(idioma, f"La subconsulta calcula primero la media de precio: {sum(f[4] for f in filas)} / {len(filas)} = {_num(media)}. Después se cuentan las filas con precio estrictamente mayor.", f"The subquery first computes the average precio: {sum(f[4] for f in filas)} / {len(filas)} = {_num(media)}. Then rows with a strictly greater precio are counted.")
+        cierre = t(idioma, f"filas por encima de la media: {esperado}", f"rows above the average: {esperado}")
+    elif modo == "distinct_null":
+        consulta = "SELECT COUNT(DISTINCT producto) FROM pedidos WHERE estado <> 'cancelado';"
+        validas = [f for f in filas if f[5] is not None and f[5] != "cancelado"]
+        esperado = len({f[2] for f in validas})
+        lineas = [f"id {f[0]}: estado {_literal_sql(f[5])}, producto {f[2]}" + (" ✓" if f[5] is not None and f[5] != "cancelado" else "") for f in filas]
+        regla = t(idioma, "Trampa: estado <> 'cancelado' es NULL (no verdadero) cuando estado es NULL, así que esas filas también quedan fuera. Entre las que pasan, cuento productos distintos.", "Trap: estado <> 'cancelado' is NULL (not true) when estado is NULL, so those rows are also excluded. Among the rows that pass, I count distinct products.")
+        cierre = t(idioma, f"productos distintos entre las filas marcadas: {', '.join(sorted({f[2] for f in validas}))} → {esperado}", f"distinct products among the ticked rows: {', '.join(sorted({f[2] for f in validas}))} → {esperado}")
+    elif modo == "rank":
+        if sqlite3.sqlite_version_info < (3, 25):
+            return None
+        objetivo = rng.choice(filas)
+        consulta = "SELECT id, RANK() OVER (ORDER BY cantidad * precio DESC) AS r FROM pedidos;"
+        pregunta = t(idioma, f"¿Qué valor de r tiene la fila con id = {objetivo[0]}?", f"What value of r does the row with id = {objetivo[0]} get?")
+        esperado = 1 + sum(1 for v in importe.values() if v > importe[objetivo[0]])
+        lineas = [f"id {f[0]}: {importe[f[0]]}" for f in sorted(filas, key=lambda f: -importe[f[0]])]
+        regla = t(idioma, "RANK() asigna 1 + número de filas con un importe estrictamente mayor; los empates comparten rango y dejan huecos.", "RANK() assigns 1 + the number of rows with a strictly larger amount; ties share a rank and leave gaps.")
+        cierre = t(idioma, f"filas con importe mayor que {importe[objetivo[0]]}: {esperado - 1} → r = {esperado}", f"rows with an amount above {importe[objetivo[0]]}: {esperado - 1} → r = {esperado}")
+    else:
+        consulta = "SELECT SUM(cantidad * precio * (100 - COALESCE(descuento, 0)) / 100) FROM pedidos;"
+        parciales = [(f[0], f[3] * f[4] * (100 - (f[6] or 0)) // 100) for f in filas]
+        esperado = sum(p for _, p in parciales)
+        lineas = [f"id {f[0]}: {f[3]} × {f[4]} × (100 − {f[6] or 0}) / 100 = {f[3] * f[4] * (100 - (f[6] or 0))} / 100 = {p}" for f, (_, p) in zip(filas, parciales)]
+        regla = t(idioma, "COALESCE(descuento, 0) sustituye los NULL por 0. Todos los operandos son enteros, así que la división / 100 en SQLite es entera (trunca) fila a fila antes de sumar.", "COALESCE(descuento, 0) replaces NULL with 0. All operands are integers, so the / 100 division in SQLite is integer division (it truncates) row by row before summing.")
+        cierre = f"{' + '.join(str(p) for _, p in parciales)} = {esperado}"
+    resultado = _consultar(script, consulta)
+    if modo == "grupos":
+        obtenido = len(resultado)
+    elif modo == "rank":
+        obtenido = next(r for i, r in resultado if i == objetivo[0])
+    else:
+        obtenido = resultado[0][0]
+    if modo == "avg":
+        _exigir(abs(float(obtenido) - float(Fraction(esperado))) < 0.006, f"sql avg: sqlite {obtenido} ≠ {esperado}")
+    else:
+        _exigir(str(obtenido) == str(esperado), f"sql {modo}: sqlite {obtenido!r} ≠ {esperado!r}")
+    instruccion = t(
+        idioma,
+        f"Dado este script de SQLite:\n\n{_bloque(script, 'sql')}\n\n{pregunta}\n\n{_bloque(consulta, 'sql')}",
+        f"Given this SQLite script:\n\n{_bloque(script, 'sql')}\n\n{pregunta}\n\n{_bloque(consulta, 'sql')}",
+    )
+    pasos = regla + "\n\n" + _enumerar(lineas) + f"\n\n{t(idioma, 'Resultado', 'Result')}: {cierre}."
+    pasos += f"\n\n{_comprobacion(idioma)}: " + t(idioma, "ejecutada en SQLite, la consulta devuelve exactamente ese valor.", "run in SQLite, the query returns exactly that value.")
+    return Problema(instruccion, pasos, str(esperado), "sql_ejecutado")
+
+
+# --- 35. Navegar un documento JSON ------------------------------------------------------------------
+
+NOMBRES_JSON = ("ana", "luis", "marta", "pedro", "sofia", "diego")
+CIUDADES_JSON = ("madrid", "bogota", "lima", "quito", "sevilla", "monterrey")
+ETIQUETAS_JSON = ("admin", "beta", "soporte", "ventas", "dev")
+
+
+def json_datos(rng: random.Random, idioma: str) -> Problema | None:
+    usuarios = []
+    for i, nombre in enumerate(rng.sample(NOMBRES_JSON, rng.randint(4, 6)), start=1):
+        usuarios.append({
+            "id": i * 10 + rng.randint(0, 9),
+            "nombre": nombre,
+            "activo": rng.random() < 0.6,
+            "puntos": rng.randint(0, 500),
+            "etiquetas": rng.sample(ETIQUETAS_JSON, rng.randint(0, 3)),
+            "direccion": {"ciudad": rng.choice(CIUDADES_JSON), "cp": rng.randint(10000, 99999)},
+        })
+    documento = {"usuarios": usuarios, "total": len(usuarios)}
+    texto = json.dumps(documento, ensure_ascii=False, indent=2)
+    _exigir(json.loads(texto) == documento, "json: la ida y vuelta no coincide")
+    modo = rng.choice(("ruta", "suma_activos", "etiqueta", "max_puntos", "ultimo", "claves"))
+    if modo == "ruta":
+        k = rng.randrange(len(usuarios))
+        campo = rng.choice(("ciudad", "cp"))
+        expresion = f'datos["usuarios"][{k}]["direccion"]["{campo}"]'
+        esperado = usuarios[k]["direccion"][campo]
+        lineas = [
+            t(idioma, f'`datos["usuarios"]` es la lista de {len(usuarios)} usuarios.', f'`datos["usuarios"]` is the list of {len(usuarios)} users.'),
+            t(idioma, f"El índice {k} (empezando en 0) es el usuario «{usuarios[k]['nombre']}».", f"Index {k} (counting from 0) is user \"{usuarios[k]['nombre']}\"."),
+            t(idioma, f'Su `direccion` es un objeto anidado; `["{campo}"]` vale {json.dumps(esperado, ensure_ascii=False)}.', f'Its `direccion` is a nested object; `["{campo}"]` is {json.dumps(esperado, ensure_ascii=False)}.'),
+        ]
+    elif modo == "suma_activos":
+        expresion = 'sum(u["puntos"] for u in datos["usuarios"] if u["activo"])'
+        activos = [u for u in usuarios if u["activo"]]
+        esperado = sum(u["puntos"] for u in activos)
+        lineas = [f"{u['nombre']}: activo = {json.dumps(u['activo'])}" + (f", puntos {u['puntos']} ✓" if u["activo"] else "") for u in usuarios]
+        lineas.append(f"{t(idioma, 'Suma', 'Sum')}: {' + '.join(str(u['puntos']) for u in activos) or '0'} = {esperado}.")
+    elif modo == "etiqueta":
+        etiqueta = rng.choice(ETIQUETAS_JSON)
+        expresion = f'sum(1 for u in datos["usuarios"] if "{etiqueta}" in u["etiquetas"])'
+        esperado = sum(1 for u in usuarios if etiqueta in u["etiquetas"])
+        lineas = [f"{u['nombre']}: {json.dumps(u['etiquetas'])}" + (" ✓" if etiqueta in u["etiquetas"] else "") for u in usuarios]
+    elif modo == "max_puntos":
+        mayor = max(u["puntos"] for u in usuarios)
+        if sum(1 for u in usuarios if u["puntos"] == mayor) != 1:
+            return None
+        expresion = 'max(datos["usuarios"], key=lambda u: u["puntos"])["nombre"]'
+        esperado = next(u["nombre"] for u in usuarios if u["puntos"] == mayor)
+        lineas = [f"{u['nombre']}: {u['puntos']}" for u in usuarios]
+        lineas.append(t(idioma, f"El máximo es {mayor}, de «{esperado}».", f"The maximum is {mayor}, belonging to \"{esperado}\"."))
+    elif modo == "ultimo":
+        expresion = 'datos["usuarios"][-1]["id"]'
+        esperado = usuarios[-1]["id"]
+        lineas = [t(idioma, f"El índice −1 es el último elemento de la lista: «{usuarios[-1]['nombre']}», con id {esperado}.", f"Index −1 is the last element of the list: \"{usuarios[-1]['nombre']}\", with id {esperado}.")]
+    else:
+        k = rng.randrange(len(usuarios))
+        expresion = f'len(datos["usuarios"][{k}])'
+        esperado = len(usuarios[k])
+        lineas = [t(idioma, f"`len` de un diccionario cuenta sus claves de primer nivel: {', '.join(usuarios[k].keys())} → {esperado} (las claves anidadas de `direccion` no cuentan).", f"`len` of a dictionary counts its top-level keys: {', '.join(usuarios[k].keys())} → {esperado} (the nested keys inside `direccion` do not count).")]
+    espacio = {"datos": json.loads(texto)}
+    obtenido = eval(expresion, {"__builtins__": {"sum": sum, "len": len, "max": max}}, espacio)
+    _exigir(obtenido == esperado, f"json: eval {obtenido!r} ≠ {esperado!r}")
+    instruccion = t(
+        idioma,
+        f"`datos` es el resultado de `json.loads` sobre este documento:\n\n{_bloque(texto, 'json')}\n\n¿Qué devuelve `{expresion}`?",
+        f"`datos` is the result of `json.loads` on this document:\n\n{_bloque(texto, 'json')}\n\nWhat does `{expresion}` return?",
+    )
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: " + t(idioma, "evaluada sobre el documento, la expresión devuelve exactamente", "evaluated on the document, the expression returns exactly") + f" {json.dumps(esperado, ensure_ascii=False)}."
+    return Problema(instruccion, pasos, str(esperado), "json_datos")
+
+
+# --- 36. Expresiones cron --------------------------------------------------------------------------
+
+DIAS_SEMANA = {
+    "es": ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"),
+    "en": ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"),
+}
+
+
+def _campo_cron(campo: str, valor: int) -> bool:
+    """Indica si `valor` cumple un campo cron con listas, rangos y pasos (`*/n`, `a-b`, `a,b`)."""
+    for parte in campo.split(","):
+        paso = 1
+        if "/" in parte:
+            parte, paso_txt = parte.split("/")
+            paso = int(paso_txt)
+        if parte == "*":
+            inicio, fin = 0, 10**6
+        elif "-" in parte:
+            inicio, fin = (int(x) for x in parte.split("-"))
+        else:
+            inicio = fin = int(parte)
+        if inicio <= valor <= fin and (valor - inicio) % paso == 0:
+            return True
+    return False
+
+
+def _coincide_cron(expresion: str, minuto: int, hora: int, dia_cron: int) -> bool:
+    campo_min, campo_hora, _, _, campo_dow = expresion.split()
+    dow = campo_dow.replace("7", "0")
+    return _campo_cron(campo_min, minuto) and _campo_cron(campo_hora, hora) and _campo_cron(dow, dia_cron)
+
+
+def _ejecuciones_semana(expresion: str) -> dict[int, list[tuple[int, int]]]:
+    """Minutos (hora, minuto) en que dispara cada día de la semana; la clave 0 es lunes (cron 1)."""
+    por_dia: dict[int, list[tuple[int, int]]] = {}
+    for dia in range(7):
+        dia_cron = (dia + 1) % 7
+        por_dia[dia] = [(h, m) for h in range(24) for m in range(60) if _coincide_cron(expresion, m, h, dia_cron)]
+    return por_dia
+
+
+def cron(rng: random.Random, idioma: str) -> Problema | None:
+    plantilla = rng.choice(("cada_n", "cada_n_horas", "diaria", "laborables", "franja", "medias", "finde", "lmv"))
+    m, h = rng.randint(0, 59), rng.randint(0, 23)
+    h1 = rng.randint(6, 12)
+    h2 = rng.randint(h1 + 2, 20)
+    if plantilla == "cada_n":
+        n = rng.choice((5, 10, 15, 20, 30))
+        expresion, formula, por_dia = f"*/{n} * * * *", f"60/{n} × 24 = {60 // n} × 24", 1440 // n
+    elif plantilla == "cada_n_horas":
+        n = rng.choice((2, 3, 4, 6, 8, 12))
+        expresion, formula, por_dia = f"0 */{n} * * *", f"24/{n}", 24 // n
+    elif plantilla == "diaria":
+        expresion, formula, por_dia = f"{m} {h} * * *", "1", 1
+    elif plantilla == "laborables":
+        expresion, formula, por_dia = f"{m} {h} * * 1-5", None, None
+    elif plantilla == "franja":
+        n = rng.choice((10, 15, 20, 30))
+        expresion, formula, por_dia = f"*/{n} {h1}-{h2} * * *", f"({h2} − {h1} + 1) × 60/{n} = {h2 - h1 + 1} × {60 // n}", (h2 - h1 + 1) * (60 // n)
+    elif plantilla == "medias":
+        expresion, formula, por_dia = f"0,30 {h1}-{h2} * * 1-5", None, None
+    elif plantilla == "finde":
+        expresion, formula, por_dia = f"{m} {h} * * {rng.choice(('0', '6', '7'))}", None, None
+    else:
+        expresion, formula, por_dia = f"0 {h} * * 1,3,5", None, None
+    semana = _ejecuciones_semana(expresion)
+    total_semana = sum(len(v) for v in semana.values())
+    campos = t(idioma, "(minuto hora día-del-mes mes día-de-la-semana; 1-5 = lunes a viernes, 0 o 7 = domingo)", "(minute hour day-of-month month day-of-week; 1-5 = Monday to Friday, 0 or 7 = Sunday)")
+    modo = rng.choice(("dia", "semana", "siguiente")) if por_dia is not None else rng.choice(("semana", "siguiente"))
+    if modo == "dia":
+        _exigir(len(semana[0]) == por_dia, f"cron {expresion}: fórmula {por_dia} ≠ enumeración {len(semana[0])}")
+        instruccion = t(idioma, f"¿Cuántas veces al día se ejecuta la tarea cron `{expresion}` {campos}?", f"How many times a day does the cron job `{expresion}` run {campos}?")
+        lineas = [t(idioma, f"Campos: minuto `{expresion.split()[0]}`, hora `{expresion.split()[1]}`, sin restricción de día.", f"Fields: minute `{expresion.split()[0]}`, hour `{expresion.split()[1]}`, no day restriction."), f"{formula} = {por_dia}."]
+        respuesta = por_dia
+        comprobacion = t(idioma, f"enumerando los 1440 minutos del día, coinciden exactamente {por_dia}; la primera ejecución es a las {semana[0][0][0]:02d}:{semana[0][0][1]:02d} y la última a las {semana[0][-1][0]:02d}:{semana[0][-1][1]:02d}.", f"enumerating the 1440 minutes of a day, exactly {por_dia} match; the first run is at {semana[0][0][0]:02d}:{semana[0][0][1]:02d} and the last at {semana[0][-1][0]:02d}:{semana[0][-1][1]:02d}.")
+    elif modo == "semana":
+        instruccion = t(idioma, f"¿Cuántas veces a la semana se ejecuta la tarea cron `{expresion}` {campos}?", f"How many times a week does the cron job `{expresion}` run {campos}?")
+        lineas = [f"{DIAS_SEMANA[idioma][d]}: {len(v)}" for d, v in semana.items()]
+        respuesta = total_semana
+        comprobacion = f"{' + '.join(str(len(v)) for v in semana.values())} = {total_semana}."
+    else:
+        dia = rng.choice([d for d, v in semana.items() if len(v) >= 1])
+        ejecuciones = semana[dia]
+        if len(ejecuciones) < 2 and rng.random() < 0.5:
+            return None
+        ultima = ejecuciones[-1]
+        tope = ultima[0] * 60 + ultima[1] - 1
+        if tope < 0:
+            return None
+        ahora = rng.randint(0, tope)
+        siguiente = next(e for e in ejecuciones if e[0] * 60 + e[1] > ahora)
+        respuesta_txt = f"{siguiente[0]:02d}:{siguiente[1]:02d}"
+        instruccion = t(
+            idioma,
+            f"La tarea cron `{expresion}` {campos} está programada. Si hoy es {DIAS_SEMANA[idioma][dia]} y son las {ahora // 60:02d}:{ahora % 60:02d}, ¿a qué hora (HH:MM) se ejecuta la próxima vez hoy?",
+            f"The cron job `{expresion}` {campos} is scheduled. If today is {DIAS_SEMANA[idioma][dia]} and the time is {ahora // 60:02d}:{ahora % 60:02d}, at what time (HH:MM) does it next run today?",
+        )
+        proximas = [e for e in ejecuciones if e[0] * 60 + e[1] > ahora][:4]
+        lineas = [
+            t(idioma, f"El día de la semana ({DIAS_SEMANA[idioma][dia]}) cumple el campo `{expresion.split()[4]}`.", f"The weekday ({DIAS_SEMANA[idioma][dia]}) satisfies the `{expresion.split()[4]}` field."),
+            t(idioma, f"Ejecuciones de hoy posteriores a las {ahora // 60:02d}:{ahora % 60:02d}: {', '.join(f'{a:02d}:{b:02d}' for a, b in proximas)}{'…' if len(proximas) == 4 else ''}.", f"Today's runs after {ahora // 60:02d}:{ahora % 60:02d}: {', '.join(f'{a:02d}:{b:02d}' for a, b in proximas)}{'…' if len(proximas) == 4 else ''}."),
+            t(idioma, f"La primera es {respuesta_txt}.", f"The first one is {respuesta_txt}."),
+        ]
+        respuesta = respuesta_txt
+        comprobacion = t(idioma, f"{respuesta_txt} cumple minuto `{expresion.split()[0]}` y hora `{expresion.split()[1]}`, y ningún minuto entre {ahora // 60:02d}:{ahora % 60:02d} y esa hora los cumple.", f"{respuesta_txt} satisfies minute `{expresion.split()[0]}` and hour `{expresion.split()[1]}`, and no minute between {ahora // 60:02d}:{ahora % 60:02d} and then does.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(respuesta), "cron")
+
+
+# --- 37. IEEE 754 y fracciones binarias ------------------------------------------------------------
+
+
+def _valor_float32_exacto(rng: random.Random) -> Fraction:
+    if rng.random() < 0.4:
+        return Fraction(rng.randint(1, 300)) * rng.choice((1, -1))
+    return Fraction(rng.randint(1, 63), 1 << rng.randint(1, 4)) * rng.choice((1, 1, -1))
+
+
+def ieee754(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("codificar", "decodificar", "fraccion"))
+    if modo == "fraccion":
+        denominador = 1 << rng.randint(2, 5)
+        valor = Fraction(rng.randint(1, denominador - 1), denominador)
+        bits, resto, lineas = [], valor, []
+        while resto:
+            resto *= 2
+            bit = 1 if resto >= 1 else 0
+            lineas.append(f"{_num(resto / 2)} × 2 = {_num(resto)} → {t(idioma, 'bit', 'bit')} {bit}" + (f", {t(idioma, 'queda', 'carry on with')} {_num(resto - 1)}" if bit and resto - 1 else ""))
+            if bit:
+                resto -= 1
+            bits.append(str(bit))
+        binario = "0." + "".join(bits)
+        _exigir(sum(Fraction(int(b), 1 << (i + 1)) for i, b in enumerate(bits)) == valor, "fracción binaria")
+        instruccion = t(idioma, f"Escribe {_num(valor)} en binario (parte fraccionaria exacta, sin exponente).", f"Write {_num(valor)} in binary (exact fractional part, no exponent).")
+        pasos = t(idioma, "Multiplico por 2 repetidamente: la parte entera de cada producto es el siguiente bit tras la coma.", "I repeatedly multiply by 2: the integer part of each product is the next bit after the point.") + "\n\n" + _enumerar(lineas)
+        pasos += f"\n\n{_comprobacion(idioma)}: {' + '.join(f'{b}·2^-{i + 1}' for i, b in enumerate(bits) if b == '1')} = {_num(valor)}."
+        return Problema(instruccion, pasos, binario, "ieee754")
+    valor = _valor_float32_exacto(rng)
+    empaquetado = struct.pack(">f", float(valor))
+    hexadecimal = empaquetado.hex()
+    bits32 = format(int.from_bytes(empaquetado, "big"), "032b")
+    signo, exp_bits, mant_bits = bits32[0], bits32[1:9], bits32[9:]
+    exponente = int(exp_bits, 2) - 127
+    magnitud = abs(valor)
+    _exigir((1 + Fraction(int(mant_bits, 2), 1 << 23)) * Fraction(2) ** exponente == magnitud, "ieee754: descomposición")
+    mantisa_frac = magnitud / Fraction(2) ** exponente - 1
+    lineas = [
+        t(idioma, f"Signo: {'negativo → 1' if valor < 0 else 'positivo → 0'}.", f"Sign: {'negative → 1' if valor < 0 else 'positive → 0'}."),
+        t(idioma, f"Normalizo: {_num(magnitud)} = {_num(1 + mantisa_frac)} × 2^{exponente}.", f"Normalise: {_num(magnitud)} = {_num(1 + mantisa_frac)} × 2^{exponente}."),
+        t(idioma, f"Exponente con sesgo 127: {exponente} + 127 = {exponente + 127} = {exp_bits}.", f"Biased exponent (bias 127): {exponente} + 127 = {exponente + 127} = {exp_bits}."),
+        t(idioma, f"Mantisa (23 bits, sin el 1 implícito): {_num(mantisa_frac)} = {mant_bits}.", f"Mantissa (23 bits, implicit 1 dropped): {_num(mantisa_frac)} = {mant_bits}."),
+        t(idioma, f"Bits: {signo} {exp_bits} {_agrupar(mant_bits)} → hexadecimal {hexadecimal}.", f"Bits: {signo} {exp_bits} {_agrupar(mant_bits)} → hexadecimal {hexadecimal}."),
+    ]
+    if modo == "codificar":
+        instruccion = t(idioma, f"Representa {_num(valor)} como float de 32 bits IEEE 754 (binary32). Responde con los 8 dígitos hexadecimales en minúsculas, sin prefijo.", f"Represent {_num(valor)} as a 32-bit IEEE 754 float (binary32). Answer with the 8 lowercase hexadecimal digits, no prefix.")
+        respuesta = hexadecimal
+        comprobacion = t(idioma, f"(−1)^{signo} × {_num(1 + mantisa_frac)} × 2^{exponente} = {_num(valor)}.", f"(−1)^{signo} × {_num(1 + mantisa_frac)} × 2^{exponente} = {_num(valor)}.")
+    else:
+        instruccion = t(idioma, f"El patrón de bits 0x{hexadecimal} es un float de 32 bits IEEE 754. ¿Qué valor decimal representa?", f"The bit pattern 0x{hexadecimal} is a 32-bit IEEE 754 float. Which decimal value does it represent?")
+        lineas = [
+            f"0x{hexadecimal} = {signo} {exp_bits} {_agrupar(mant_bits)} ({t(idioma, 'signo, exponente, mantisa', 'sign, exponent, mantissa')}).",
+            t(idioma, f"Exponente: {exp_bits} = {exponente + 127}; menos el sesgo 127 → {exponente}.", f"Exponent: {exp_bits} = {exponente + 127}; minus the 127 bias → {exponente}."),
+            t(idioma, f"Mantisa: 1 + {mant_bits} en binario = 1 + {_num(mantisa_frac)} = {_num(1 + mantisa_frac)}.", f"Mantissa: 1 + binary {mant_bits} = 1 + {_num(mantisa_frac)} = {_num(1 + mantisa_frac)}."),
+            f"({'−' if signo == '1' else '+'}) {_num(1 + mantisa_frac)} × 2^{exponente} = {_num(valor)}.",
+        ]
+        respuesta = _num(valor)
+        comprobacion = t(idioma, f"codificar {_num(valor)} de vuelta da {hexadecimal}.", f"encoding {_num(valor)} back yields {hexadecimal}.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "ieee754")
+
+
+# --- 38. Programación dinámica ---------------------------------------------------------------------
+
+PALABRAS_EDICION = ("casa", "caso", "cosa", "masa", "mesa", "pesa", "peso", "piso", "gato", "pato", "plato", "plata", "rata", "ramo", "remo", "reto", "roto", "moto")
+
+
+def _lcs_fuerza_bruta(a: str, b: str) -> int:
+    mejor = 0
+    for mascara in range(1 << len(a)):
+        sub = "".join(c for i, c in enumerate(a) if mascara >> i & 1)
+        it = iter(b)
+        if all(c in it for c in sub):
+            mejor = max(mejor, len(sub))
+    return mejor
+
+
+def programacion_dinamica(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("monedas_formas", "monedas_minimo", "lcs", "edicion", "mochila"))
+    if modo in ("monedas_formas", "monedas_minimo"):
+        monedas = rng.choice(((1, 2, 5), (1, 3, 4), (2, 3, 5), (1, 5, 10), (3, 4)))
+        cantidad = rng.randint(7, 20)
+        if modo == "monedas_formas":
+            dp = [1] + [0] * cantidad
+            lineas = []
+            for moneda in monedas:
+                for x in range(moneda, cantidad + 1):
+                    dp[x] += dp[x - moneda]
+                lineas.append(t(idioma, f"tras la moneda {moneda}: dp = {_lista(dp)}", f"after coin {moneda}: dp = {_lista(dp)}"))
+            esperado = dp[cantidad]
+            fuerza = sum(1 for combo in itertools.product(*(range(cantidad // m + 1) for m in monedas)) if sum(c * m for c, m in zip(combo, monedas)) == cantidad)
+            _exigir(fuerza == esperado, "monedas: formas")
+            if esperado == 0:
+                return None
+            instruccion = t(idioma, f"Con monedas de {', '.join(map(str, monedas))} (cantidad ilimitada de cada una), ¿de cuántas formas distintas se puede formar exactamente {cantidad}? El orden no importa.", f"With coins of {', '.join(map(str, monedas))} (unlimited supply), in how many distinct ways can exactly {cantidad} be formed? Order does not matter.")
+            regla = t(idioma, "dp[x] = formas de sumar x. Recorro las monedas una a una (así no se cuentan ordenaciones) y para cada x sumo dp[x − moneda].", "dp[x] = ways to make x. I process coins one at a time (so orderings are not counted) and for each x add dp[x − coin].")
+            comprobacion = t(idioma, f"una enumeración por fuerza bruta de todas las combinaciones de cantidades da también {esperado}.", f"a brute-force enumeration of all count combinations also gives {esperado}.")
+        else:
+            inf = 10**9
+            dp = [0] + [inf] * cantidad
+            for x in range(1, cantidad + 1):
+                dp[x] = min((dp[x - m] + 1 for m in monedas if m <= x), default=inf)
+            esperado = dp[cantidad]
+            if esperado >= inf:
+                return None
+            fuerza = min((sum(combo) for combo in itertools.product(*(range(cantidad // m + 1) for m in monedas)) if sum(c * m for c, m in zip(combo, monedas)) == cantidad), default=None)
+            _exigir(fuerza == esperado, "monedas: mínimo")
+            codicioso, resto = 0, cantidad
+            for m in sorted(monedas, reverse=True):
+                codicioso += resto // m
+                resto %= m
+            lineas = [f"dp = {_lista(dp)}"]
+            lineas.append(t(idioma, f"dp[{cantidad}] = {esperado}.", f"dp[{cantidad}] = {esperado}."))
+            if resto == 0 and codicioso != esperado:
+                lineas.append(t(idioma, f"El método codicioso (mayor moneda primero) usaría {codicioso}: no es óptimo con estas monedas.", f"The greedy method (largest coin first) would use {codicioso}: not optimal with these coins."))
+            instruccion = t(idioma, f"Con monedas de {', '.join(map(str, monedas))}, ¿cuál es el mínimo número de monedas para formar exactamente {cantidad}?", f"With coins of {', '.join(map(str, monedas))}, what is the minimum number of coins to form exactly {cantidad}?")
+            regla = t(idioma, "dp[x] = mínimo de monedas para x, con dp[0] = 0 y dp[x] = 1 + min(dp[x − m]) sobre las monedas m ≤ x.", "dp[x] = minimum coins for x, with dp[0] = 0 and dp[x] = 1 + min(dp[x − m]) over coins m ≤ x.")
+            comprobacion = t(idioma, f"probando todas las combinaciones de cantidades, el mínimo también es {esperado}.", f"trying every combination of counts, the minimum is also {esperado}.")
+    elif modo == "lcs":
+        alfabeto = "abcd"
+        a = "".join(rng.choice(alfabeto) for _ in range(rng.randint(4, 6)))
+        b = "".join(rng.choice(alfabeto) for _ in range(rng.randint(4, 6)))
+        tabla = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+        for i in range(1, len(a) + 1):
+            for j in range(1, len(b) + 1):
+                tabla[i][j] = tabla[i - 1][j - 1] + 1 if a[i - 1] == b[j - 1] else max(tabla[i - 1][j], tabla[i][j - 1])
+        esperado = tabla[len(a)][len(b)]
+        _exigir(_lcs_fuerza_bruta(a, b) == esperado, "lcs")
+        if esperado < 2:
+            return None
+        lineas = [f"{t(idioma, 'fila', 'row')} {a[i - 1]}: {_lista(tabla[i][1:])}" for i in range(1, len(a) + 1)]
+        instruccion = t(idioma, f"¿Cuál es la longitud de la subsecuencia común más larga (LCS) de \"{a}\" y \"{b}\"?", f"What is the length of the longest common subsequence (LCS) of \"{a}\" and \"{b}\"?")
+        regla = t(idioma, f"Tabla L[i][j] = LCS de los prefijos a[:i] y b[:j]: si los caracteres coinciden, L[i−1][j−1] + 1; si no, max(L[i−1][j], L[i][j−1]). Columnas: {' '.join(b)}.", f"Table L[i][j] = LCS of prefixes a[:i] and b[:j]: if the characters match, L[i−1][j−1] + 1; otherwise max(L[i−1][j], L[i][j−1]). Columns: {' '.join(b)}.")
+        comprobacion = t(idioma, f"la esquina inferior derecha vale {esperado} y una enumeración de todas las subsecuencias de \"{a}\" confirma que ninguna más larga aparece en \"{b}\".", f"the bottom-right corner is {esperado} and enumerating every subsequence of \"{a}\" confirms no longer one appears in \"{b}\".")
+    elif modo == "edicion":
+        a, b = rng.sample(PALABRAS_EDICION, 2)
+        tabla = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+        for i in range(len(a) + 1):
+            for j in range(len(b) + 1):
+                if i == 0 or j == 0:
+                    tabla[i][j] = i + j
+                else:
+                    tabla[i][j] = min(tabla[i - 1][j] + 1, tabla[i][j - 1] + 1, tabla[i - 1][j - 1] + (a[i - 1] != b[j - 1]))
+        esperado = tabla[len(a)][len(b)]
+
+        def _recursivo(x: str, y: str) -> int:
+            if not x or not y:
+                return len(x) + len(y)
+            if x[0] == y[0]:
+                return _recursivo(x[1:], y[1:])
+            return 1 + min(_recursivo(x[1:], y), _recursivo(x, y[1:]), _recursivo(x[1:], y[1:]))
+
+        _exigir(_recursivo(a, b) == esperado, "edición")
+        lineas = [f"{t(idioma, 'fila', 'row')} ∅: {_lista(tabla[0])}"] + [f"{t(idioma, 'fila', 'row')} {a[i - 1]}: {_lista(tabla[i])}" for i in range(1, len(a) + 1)]
+        instruccion = t(idioma, f"¿Cuál es la distancia de edición (Levenshtein: inserción, borrado o sustitución cuestan 1) entre \"{a}\" y \"{b}\"?", f"What is the edit distance (Levenshtein: insertion, deletion or substitution cost 1) between \"{a}\" and \"{b}\"?")
+        regla = t(idioma, f"Tabla D[i][j] = distancia entre a[:i] y b[:j]; D[i][0] = i, D[0][j] = j y D[i][j] = min(D[i−1][j] + 1, D[i][j−1] + 1, D[i−1][j−1] + [a_i ≠ b_j]). Columnas: ∅ {' '.join(b)}.", f"Table D[i][j] = distance between a[:i] and b[:j]; D[i][0] = i, D[0][j] = j and D[i][j] = min(D[i−1][j] + 1, D[i][j−1] + 1, D[i−1][j−1] + [a_i ≠ b_j]). Columns: ∅ {' '.join(b)}.")
+        comprobacion = t(idioma, f"la esquina inferior derecha vale {esperado}; una recursión directa sobre las dos cadenas da lo mismo.", f"the bottom-right corner is {esperado}; a direct recursion over both strings agrees.")
+    else:
+        objetos = [(rng.randint(1, 6), rng.randint(1, 12)) for _ in range(rng.randint(3, 4))]
+        capacidad = rng.randint(5, 12)
+        mejor = 0
+        subconjuntos = []
+        for r in range(len(objetos) + 1):
+            for sub in itertools.combinations(range(len(objetos)), r):
+                peso = sum(objetos[i][0] for i in sub)
+                valor = sum(objetos[i][1] for i in sub)
+                if peso <= capacidad:
+                    subconjuntos.append((sub, peso, valor))
+                    mejor = max(mejor, valor)
+        if sum(1 for _, _, v in subconjuntos if v == mejor) != 1:
+            return None
+        dp = [0] * (capacidad + 1)
+        for peso, valor in objetos:
+            for c in range(capacidad, peso - 1, -1):
+                dp[c] = max(dp[c], dp[c - peso] + valor)
+        _exigir(dp[capacidad] == mejor, "mochila")
+        esperado = mejor
+        lineas = [f"{{{', '.join(str(i + 1) for i in sub)}}}: {t(idioma, 'peso', 'weight')} {p}, {t(idioma, 'valor', 'value')} {v}" + (" ✓" if v == mejor else "") for sub, p, v in subconjuntos if sub]
+        instruccion = t(idioma, f"Mochila 0/1 con capacidad {capacidad}. Objetos (peso, valor): {', '.join(f'{i + 1}: ({p}, {v})' for i, (p, v) in enumerate(objetos))}. ¿Cuál es el valor máximo que cabe?", f"0/1 knapsack with capacity {capacidad}. Items (weight, value): {', '.join(f'{i + 1}: ({p}, {v})' for i, (p, v) in enumerate(objetos))}. What is the maximum value that fits?")
+        regla = t(idioma, f"Con {len(objetos)} objetos hay {1 << len(objetos)} subconjuntos; listo los que caben (peso ≤ {capacidad}) y tomo el de mayor valor.", f"With {len(objetos)} items there are {1 << len(objetos)} subsets; I list those that fit (weight ≤ {capacidad}) and take the most valuable.")
+        comprobacion = t(idioma, f"la tabla dp de la mochila (dp[c] = mejor valor con capacidad c) termina en dp = {_lista(dp)}, y dp[{capacidad}] = {esperado}.", f"the knapsack dp table (dp[c] = best value with capacity c) ends as dp = {_lista(dp)}, and dp[{capacidad}] = {esperado}.")
+    pasos = regla + "\n\n" + _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(esperado), "programacion_dinamica")
+
+
+# --- 39. Recuentos en algoritmos de ordenación y búsqueda ---------------------------------------------
+
+
+def ordenacion_conteo(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("burbuja", "insercion", "seleccion", "binaria"))
+    datos = rng.sample(range(1, 60), rng.randint(6, 8))
+    if modo == "burbuja":
+        a = datos[:]
+        intercambios = 0
+        for i in range(len(a)):
+            for j in range(len(a) - 1 - i):
+                if a[j] > a[j + 1]:
+                    a[j], a[j + 1] = a[j + 1], a[j]
+                    intercambios += 1
+        inversiones = [(x, y) for i, x in enumerate(datos) for y in datos[i + 1:] if x > y]
+        _exigir(len(inversiones) == intercambios, "burbuja: inversiones ≠ intercambios")
+        if intercambios == 0:
+            return None
+        instruccion = t(idioma, f"¿Cuántos intercambios de elementos adyacentes realiza el ordenamiento burbuja (bubble sort) estándar para ordenar {_lista(datos)} de menor a mayor?", f"How many adjacent swaps does standard bubble sort perform to sort {_lista(datos)} in ascending order?")
+        regla = t(idioma, "Cada intercambio de burbuja deshace exactamente una inversión (un par i < j con a[i] > a[j]), así que el total es el número de inversiones.", "Each bubble swap undoes exactly one inversion (a pair i < j with a[i] > a[j]), so the total is the number of inversions.")
+        lineas = [f"{x}: {t(idioma, 'menores a su derecha', 'smaller values to its right')}: {_lista([y for y in datos[i + 1:] if y < x])} → {sum(1 for y in datos[i + 1:] if y < x)}" for i, x in enumerate(datos)]
+        esperado = intercambios
+        comprobacion = t(idioma, f"simulando la burbuja pasada a pasada se cuentan también {intercambios} intercambios.", f"simulating bubble sort pass by pass also counts {intercambios} swaps.")
+    elif modo == "insercion":
+        a = datos[:]
+        comparaciones, lineas = 0, []
+        for i in range(1, len(a)):
+            clave, j, desplazados = a[i], i - 1, 0
+            while j >= 0 and a[j] > clave:
+                a[j + 1] = a[j]
+                j -= 1
+                desplazados += 1
+                comparaciones += 1
+            if j >= 0:
+                comparaciones += 1
+            a[j + 1] = clave
+            lineas.append(t(idioma, f"insertar {clave}: {desplazados} desplazamiento(s), {desplazados + (1 if j >= 0 else 0)} comparación(es) → {_lista(a[:i + 1])}", f"insert {clave}: {desplazados} shift(s), {desplazados + (1 if j >= 0 else 0)} comparison(s) → {_lista(a[:i + 1])}"))
+        codigo = "def insercion(a):\n    comparaciones = 0\n    for i in range(1, len(a)):\n        clave, j = a[i], i - 1\n        while j >= 0:\n            comparaciones += 1\n            if a[j] <= clave:\n                break\n            a[j + 1] = a[j]\n            j -= 1\n        a[j + 1] = clave\n    return comparaciones\n\n" f"print(insercion({_lista(datos)}))"
+        _exigir(int(_ejecutar(codigo)) == comparaciones, "inserción: comparaciones")
+        instruccion = t(idioma, "¿Qué imprime este programa (número de comparaciones `a[j] <= clave` del ordenamiento por inserción)?", "What does this program print (number of `a[j] <= clave` comparisons made by insertion sort)?") + "\n\n" + _bloque(codigo)
+        regla = t(idioma, "Cada elemento se compara con los anteriores de derecha a izquierda hasta encontrar uno menor o igual (una comparación extra) o agotar el prefijo (sin comparación extra).", "Each element is compared with the previous ones from right to left until a smaller-or-equal one is found (one extra comparison) or the prefix runs out (no extra comparison).")
+        esperado = comparaciones
+        comprobacion = t(idioma, f"la suma de comparaciones por inserción da {comparaciones}; con la lista ya ordenada serían {len(datos) - 1} y con la inversa {len(datos) * (len(datos) - 1) // 2}.", f"adding the comparisons per insertion gives {comparaciones}; for an already sorted list it would be {len(datos) - 1} and for the reverse {len(datos) * (len(datos) - 1) // 2}.")
+    elif modo == "seleccion":
+        a = datos[:]
+        intercambios, lineas = 0, []
+        for i in range(len(a) - 1):
+            minimo = min(range(i, len(a)), key=lambda k: a[k])
+            if minimo != i:
+                a[i], a[minimo] = a[minimo], a[i]
+                intercambios += 1
+                lineas.append(t(idioma, f"posición {i}: el mínimo del resto es {a[i]} (estaba en {minimo}) → intercambio → {_lista(a)}", f"position {i}: minimum of the rest is {a[i]} (was at {minimo}) → swap → {_lista(a)}"))
+            else:
+                lineas.append(t(idioma, f"posición {i}: {a[i]} ya es el mínimo → sin intercambio", f"position {i}: {a[i]} is already the minimum → no swap"))
+        if intercambios == 0:
+            return None
+        instruccion = t(idioma, f"El ordenamiento por selección recorre las posiciones 0 a n−2, busca el mínimo del resto y lo intercambia con la posición actual solo si no está ya ahí. ¿Cuántos intercambios hace sobre {_lista(datos)}?", f"Selection sort walks positions 0 to n−2, finds the minimum of the rest and swaps it into the current position only if it is not already there. How many swaps does it make on {_lista(datos)}?")
+        regla = t(idioma, "Como máximo hay un intercambio por posición; cuento solo las posiciones donde el mínimo no estaba ya colocado.", "There is at most one swap per position; I count only the positions where the minimum was not already in place.")
+        esperado = intercambios
+        comprobacion = t(idioma, f"{intercambios} intercambios ≤ n − 1 = {len(datos) - 1}, y la lista final {_lista(a)} está ordenada.", f"{intercambios} swaps ≤ n − 1 = {len(datos) - 1}, and the final list {_lista(a)} is sorted.")
+    else:
+        ordenados = sorted(rng.sample(range(1, 100), rng.randint(9, 16)))
+        objetivo = rng.choice(ordenados)
+        lo, hi, iteraciones, lineas = 0, len(ordenados) - 1, 0, []
+        while lo <= hi:
+            iteraciones += 1
+            mid = (lo + hi) // 2
+            if ordenados[mid] == objetivo:
+                lineas.append(f"lo = {lo}, hi = {hi} → mid = {mid}, a[mid] = {ordenados[mid]} = {objetivo} ✓")
+                break
+            if ordenados[mid] < objetivo:
+                lineas.append(f"lo = {lo}, hi = {hi} → mid = {mid}, a[mid] = {ordenados[mid]} < {objetivo} → lo = {mid + 1}")
+                lo = mid + 1
+            else:
+                lineas.append(f"lo = {lo}, hi = {hi} → mid = {mid}, a[mid] = {ordenados[mid]} > {objetivo} → hi = {mid - 1}")
+                hi = mid - 1
+        if iteraciones < 2:
+            return None
+        codigo = "def busqueda(a, x):\n    lo, hi, iteraciones = 0, len(a) - 1, 0\n    while lo <= hi:\n        iteraciones += 1\n        mid = (lo + hi) // 2\n        if a[mid] == x:\n            return iteraciones\n        if a[mid] < x:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n\n" f"print(busqueda({_lista(ordenados)}, {objetivo}))"
+        _exigir(int(_ejecutar(codigo)) == iteraciones, "búsqueda binaria")
+        instruccion = t(idioma, "¿Qué imprime este programa (iteraciones de la búsqueda binaria hasta encontrar x)?", "What does this program print (binary search iterations until x is found)?") + "\n\n" + _bloque(codigo)
+        regla = t(idioma, f"Sigo lo, hi y mid = (lo + hi) // 2 en cada vuelta sobre {len(ordenados)} elementos.", f"I track lo, hi and mid = (lo + hi) // 2 on each iteration over {len(ordenados)} elements.")
+        esperado = iteraciones
+        comprobacion = t(idioma, f"{iteraciones} ≤ ⌈log₂({len(ordenados)} + 1)⌉ = {math.ceil(math.log2(len(ordenados) + 1))}, el máximo posible para este tamaño.", f"{iteraciones} ≤ ⌈log₂({len(ordenados)} + 1)⌉ = {math.ceil(math.log2(len(ordenados) + 1))}, the maximum possible for this size.")
+    pasos = regla + "\n\n" + _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(esperado), "ordenacion_conteo")
+
+
+# --- 40. Montículos, pilas y notación polaca inversa -----------------------------------------------
+
+
+def heap_rpn_pila(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("heap", "rpn", "profundidad", "pila"))
+    if modo == "heap":
+        valores = rng.sample(range(1, 60), rng.randint(6, 8))
+        monticulo: list[int] = []
+        lineas = []
+        for v in valores:
+            heapq.heappush(monticulo, v)
+            lineas.append(f"push {v} → {_lista(monticulo)}")
+        extraer = rng.random() < 0.4
+        if extraer:
+            minimo = heapq.heappop(monticulo)
+            lineas.append(t(idioma, f"pop devuelve {minimo}; el último elemento sube a la raíz y baja (sift-down) → {_lista(monticulo)}", f"pop returns {minimo}; the last element moves to the root and sifts down → {_lista(monticulo)}"))
+            instruccion = t(idioma, f"Se insertan en un montículo binario de mínimos (array, sift-up estándar) los valores {', '.join(map(str, valores))} en ese orden y luego se extrae el mínimo. ¿Qué valor queda en la raíz?", f"The values {', '.join(map(str, valores))} are pushed in that order onto a binary min-heap (array, standard sift-up) and then the minimum is popped. Which value is left at the root?")
+            esperado = monticulo[0]
+            comprobacion = t(idioma, f"la raíz es el menor de los restantes: min({_lista(sorted(monticulo))}) = {esperado}.", f"the root is the smallest remaining value: min({_lista(sorted(monticulo))}) = {esperado}.")
+        else:
+            k = rng.randint(1, 2)
+            instruccion = t(idioma, f"Se insertan en un montículo binario de mínimos (array, sift-up estándar: el nuevo elemento sube mientras sea menor que su padre en (i−1)//2) los valores {', '.join(map(str, valores))} en ese orden. ¿Qué valor queda en la posición {k} del array?", f"The values {', '.join(map(str, valores))} are pushed in that order onto a binary min-heap (array, standard sift-up: the new element rises while smaller than its parent at (i−1)//2). Which value is at index {k} of the array?")
+            esperado = monticulo[k]
+            comprobacion = t(idioma, f"el array final {_lista(monticulo)} cumple la propiedad de montículo (cada padre ≤ sus hijos) y la posición {k} es hija de la raíz {monticulo[0]} ≤ {esperado}.", f"the final array {_lista(monticulo)} satisfies the heap property (each parent ≤ its children) and index {k} is a child of the root {monticulo[0]} ≤ {esperado}.")
+        regla = t(idioma, "Estado del array tras cada operación:", "Array state after each operation:")
+    elif modo == "rpn":
+        operandos = [rng.randint(1, 9) for _ in range(4)]
+        operadores = [rng.choice("+-*") for _ in range(3)]
+        tokens = [str(operandos[0]), str(operandos[1]), operadores[0], str(operandos[2]), operadores[1], str(operandos[3]), operadores[2]]
+        pila: list[int] = []
+        lineas = []
+        for token in tokens:
+            if token.isdigit():
+                pila.append(int(token))
+                lineas.append(f"{token}: push → {_lista(pila)}")
+            else:
+                b, a = pila.pop(), pila.pop()
+                resultado = a + b if token == "+" else a - b if token == "-" else a * b
+                pila.append(resultado)
+                lineas.append(f"{token}: {a} {token} {b} = {resultado} → {_lista(pila)}")
+        esperado = pila[0]
+        expresion = f"((({operandos[0]} {operadores[0]} {operandos[1]}) {operadores[1]} {operandos[2]}) {operadores[2]} {operandos[3]})"
+        _exigir(eval(expresion) == esperado, "rpn")
+        instruccion = t(idioma, f"Evalúa la expresión en notación polaca inversa (RPN): `{' '.join(tokens)}`.", f"Evaluate the reverse Polish notation (RPN) expression: `{' '.join(tokens)}`.")
+        regla = t(idioma, "Recorro los tokens con una pila: un número se apila; un operador saca dos operandos (el segundo sacado es el izquierdo) y apila el resultado.", "I scan the tokens with a stack: a number is pushed; an operator pops two operands (the second popped is the left one) and pushes the result.")
+        comprobacion = t(idioma, f"en notación infija equivale a {expresion} = {esperado}.", f"in infix notation it is {expresion} = {esperado}.")
+    elif modo == "profundidad":
+        profundidad_objetivo = rng.randint(2, 4)
+        cadena, actual, maxima = "", 0, 0
+        for _ in range(rng.randint(8, 14)):
+            if actual == 0 or (actual < profundidad_objetivo and rng.random() < 0.6):
+                cadena += "("
+                actual += 1
+                maxima = max(maxima, actual)
+            else:
+                cadena += ")"
+                actual -= 1
+        cadena += ")" * actual
+        if maxima < 2:
+            return None
+        nivel, lineas = 0, []
+        for i, c in enumerate(cadena):
+            nivel += 1 if c == "(" else -1
+            lineas.append(f"{t(idioma, 'posición', 'position')} {i} `{c}`: {t(idioma, 'nivel', 'level')} {nivel}")
+        esperado = maxima
+        instruccion = t(idioma, f"¿Cuál es la profundidad máxima de anidamiento de los paréntesis en `{cadena}`?", f"What is the maximum nesting depth of the parentheses in `{cadena}`?")
+        regla = t(idioma, "Llevo un contador: +1 al abrir, −1 al cerrar; la profundidad máxima es el mayor valor alcanzado.", "I keep a counter: +1 on open, −1 on close; the maximum depth is the largest value reached.")
+        comprobacion = t(idioma, f"el contador termina en 0 (cadena equilibrada) y su máximo es {esperado}.", f"the counter ends at 0 (balanced string) and its maximum is {esperado}.")
+    else:
+        operaciones = []
+        pila = []
+        for _ in range(rng.randint(6, 9)):
+            if pila and rng.random() < 0.4:
+                operaciones.append("pop")
+            else:
+                operaciones.append(f"push {rng.randint(1, 50)}")
+        lineas = []
+        for op in operaciones:
+            if op == "pop":
+                sacado = pila.pop()
+                lineas.append(f"pop → {t(idioma, 'sale', 'removes')} {sacado} → {_lista(pila)}")
+            else:
+                pila.append(int(op.split()[1]))
+                lineas.append(f"{op} → {_lista(pila)}")
+        if not pila:
+            return None
+        pedir_cima = rng.random() < 0.6
+        esperado = pila[-1] if pedir_cima else len(pila)
+        instruccion = t(idioma, f"Sobre una pila vacía se ejecutan en orden: {', '.join(operaciones)}. ¿{'Qué valor queda en la cima' if pedir_cima else 'Cuántos elementos quedan en la pila'}?", f"Starting from an empty stack, these operations run in order: {', '.join(operaciones)}. {'Which value is on top' if pedir_cima else 'How many elements remain on the stack'}?")
+        regla = t(idioma, "LIFO: push añade por arriba y pop quita el último añadido.", "LIFO: push adds on top and pop removes the most recently added.")
+        comprobacion = t(idioma, f"la pila final es {_lista(pila)} (fondo a la izquierda): {len(pila)} elementos, cima {pila[-1]}.", f"the final stack is {_lista(pila)} (bottom on the left): {len(pila)} elements, top {pila[-1]}.")
+    pasos = regla + "\n\n" + _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(esperado), "heap_rpn_pila")
+
+
+# --- 41. Aritmética modular ------------------------------------------------------------------------
+
+PRIMOS_PEQUENOS = (7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47)
+
+
+def modular(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("potencia", "inverso", "ultimo_digito", "mcm"))
+    if modo == "potencia":
+        a, b, m = rng.randint(2, 12), rng.randint(10, 60), rng.choice(PRIMOS_PEQUENOS + (100, 1000, 97))
+        esperado = pow(a, b, m)
+        potencias, actual, lineas = {}, a % m, []
+        exponente = 1
+        while exponente <= b:
+            potencias[exponente] = actual
+            lineas.append(f"{a}^{exponente} mod {m} = {actual}")
+            actual = actual * actual % m
+            exponente *= 2
+        bits = [1 << i for i in range(b.bit_length()) if b >> i & 1]
+        producto = 1
+        for e in bits:
+            producto = producto * potencias[e] % m
+        _exigir(producto == esperado, "potencia modular")
+        instruccion = t(idioma, f"Calcula {a}^{b} mod {m} sin calcular la potencia completa.", f"Compute {a}^{b} mod {m} without evaluating the full power.")
+        regla = t(idioma, f"Exponenciación rápida: {b} = {' + '.join(map(str, bits))} en binario, así que basta con las potencias de exponente 2^k, cada una el cuadrado de la anterior módulo {m}.", f"Fast exponentiation: {b} = {' + '.join(map(str, bits))} in binary, so only the powers with exponent 2^k are needed, each the square of the previous one modulo {m}.")
+        cierre = f"{a}^{b} ≡ {' × '.join(str(potencias[e]) for e in bits)} ≡ {esperado} (mod {m})"
+        comprobacion = t(idioma, f"`pow({a}, {b}, {m})` en Python devuelve {esperado}.", f"`pow({a}, {b}, {m})` in Python returns {esperado}.")
+    elif modo == "inverso":
+        m = rng.choice(PRIMOS_PEQUENOS)
+        a = rng.randint(2, m - 1)
+        esperado = pow(a, -1, m)
+        viejo_r, r, viejo_s, s = a, m, 1, 0
+        lineas = [f"({viejo_r}, {r}) " + t(idioma, "con coeficientes", "with coefficients") + f" ({viejo_s}, {s})"]
+        while r:
+            q = viejo_r // r
+            viejo_r, r = r, viejo_r - q * r
+            viejo_s, s = s, viejo_s - q * s
+            lineas.append(f"q = {q} → ({viejo_r}, {r}), ({viejo_s}, {s})")
+        _exigir(viejo_r == 1 and viejo_s % m == esperado, "inverso modular")
+        instruccion = t(idioma, f"Halla el inverso de {a} módulo {m}, es decir, el x en [1, {m - 1}] con {a}·x ≡ 1 (mod {m}).", f"Find the inverse of {a} modulo {m}, i.e. the x in [1, {m - 1}] with {a}·x ≡ 1 (mod {m}).")
+        regla = t(idioma, f"Algoritmo de Euclides extendido sobre ({a}, {m}): mantengo pares (resto, coeficiente de {a}) hasta que el resto llega a 0; el coeficiente del último resto no nulo (1) es el inverso, reducido módulo {m}.", f"Extended Euclid on ({a}, {m}): I keep pairs (remainder, coefficient of {a}) until the remainder reaches 0; the coefficient of the last non-zero remainder (1) is the inverse, reduced modulo {m}.")
+        cierre = f"{viejo_s} mod {m} = {esperado}"
+        comprobacion = f"{a} × {esperado} = {a * esperado} = {a * esperado // m} × {m} + 1."
+    elif modo == "ultimo_digito":
+        a, n = rng.choice((2, 3, 4, 7, 8, 9, 12, 13, 17)), rng.randint(20, 400)
+        esperado = pow(a, n, 10)
+        ciclo, x = [], a % 10
+        while x not in ciclo:
+            ciclo.append(x)
+            x = x * a % 10
+        longitud = len(ciclo)
+        instruccion = t(idioma, f"¿Cuál es el último dígito decimal de {a}^{n}?", f"What is the last decimal digit of {a}^{n}?")
+        regla = t(idioma, f"El último dígito de las potencias de {a} se repite con periodo {longitud}: {', '.join(map(str, ciclo))}.", f"The last digit of the powers of {a} repeats with period {longitud}: {', '.join(map(str, ciclo))}.")
+        posicion = (n - 1) % longitud
+        lineas = [f"{n} mod {longitud} = {n % longitud}" + t(idioma, f" → posición {posicion + 1} del ciclo", f" → position {posicion + 1} in the cycle")]
+        _exigir(ciclo[posicion] == esperado, "último dígito")
+        cierre = f"{a}^{n} " + t(idioma, "termina en", "ends in") + f" {esperado}"
+        comprobacion = t(idioma, f"`pow({a}, {n}, 10)` = {esperado}.", f"`pow({a}, {n}, 10)` = {esperado}.")
+    else:
+        a, b = rng.choice((4, 6, 8, 9, 10, 12, 14, 15, 18, 20, 24, 30, 36, 45)), rng.choice((6, 8, 9, 10, 12, 15, 16, 18, 20, 25, 27, 40))
+        if a == b:
+            return None
+        g = math.gcd(a, b)
+        esperado = a * b // g
+        instruccion = t(idioma, f"Dos tareas periódicas empiezan juntas en el minuto 0; una se repite cada {a} minutos y la otra cada {b}. ¿En qué minuto vuelven a coincidir por primera vez?", f"Two periodic jobs start together at minute 0; one repeats every {a} minutes and the other every {b}. At which minute do they first coincide again?")
+        regla = t(idioma, "Coinciden en los múltiplos comunes: el primero es el mínimo común múltiplo, mcm(a, b) = a·b / mcd(a, b).", "They coincide at common multiples: the first is the least common multiple, lcm(a, b) = a·b / gcd(a, b).")
+        lineas = [f"mcd({a}, {b}) = {g}", f"{a} × {b} / {g} = {a * b} / {g} = {esperado}"]
+        cierre = f"mcm = {esperado}"
+        comprobacion = f"{esperado} / {a} = {esperado // a} " + t(idioma, "y", "and") + f" {esperado} / {b} = {esperado // b}, " + t(idioma, "ambos enteros, y ningún múltiplo menor de ambos existe por debajo.", "both integers, and no smaller common multiple exists.")
+    pasos = regla + "\n\n" + _enumerar(lineas) + f"\n\n{t(idioma, 'Resultado', 'Result')}: {cierre}.\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(esperado), "modular")
+
+
+# --- 42. Vectores y matrices -----------------------------------------------------------------------
+
+
+def _matriz_txt(matriz: list[list[int]]) -> str:
+    return "[" + ", ".join(_lista(fila) for fila in matriz) + "]"
+
+
+def vectores_matrices(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("punto", "producto", "det2", "det3", "transpuesta", "coseno"))
+    if modo == "punto":
+        n = rng.randint(3, 5)
+        u, v = [rng.randint(-5, 9) for _ in range(n)], [rng.randint(-5, 9) for _ in range(n)]
+        esperado = sum(a * b for a, b in zip(u, v))
+        lineas = [f"{a} × {b} = {a * b}" for a, b in zip(u, v)]
+        instruccion = t(idioma, f"Calcula el producto escalar de {_lista(u)} y {_lista(v)}.", f"Compute the dot product of {_lista(u)} and {_lista(v)}.")
+        regla = t(idioma, "Producto escalar: suma de los productos componente a componente.", "Dot product: sum of the component-wise products.")
+        cierre = f"{' + '.join(f'({a * b})' for a, b in zip(u, v))} = {esperado}"
+        comprobacion = t(idioma, f"tiene {n} términos, uno por componente; el signo lo deciden los productos negativos.", f"there are {n} terms, one per component; the negative products decide the sign.")
+        respuesta = str(esperado)
+    elif modo == "producto":
+        a = [[rng.randint(-3, 6) for _ in range(2)] for _ in range(2)]
+        b = [[rng.randint(-3, 6) for _ in range(2)] for _ in range(2)]
+        i, j = rng.randrange(2), rng.randrange(2)
+        esperado = sum(a[i][k] * b[k][j] for k in range(2))
+        producto = [[sum(a[r][k] * b[k][c] for k in range(2)) for c in range(2)] for r in range(2)]
+        instruccion = t(idioma, f"Con A = {_matriz_txt(a)} y B = {_matriz_txt(b)} (listas de filas), ¿cuánto vale el elemento de la fila {i} y columna {j} de A·B (índices desde 0)?", f"With A = {_matriz_txt(a)} and B = {_matriz_txt(b)} (lists of rows), what is the element at row {i}, column {j} of A·B (0-based indexes)?")
+        regla = t(idioma, f"(A·B)[i][j] = fila i de A por columna j de B: {_lista(a[i])} · {_lista([b[k][j] for k in range(2)])}.", f"(A·B)[i][j] = row i of A times column j of B: {_lista(a[i])} · {_lista([b[k][j] for k in range(2)])}.")
+        lineas = [f"{a[i][k]} × {b[k][j]} = {a[i][k] * b[k][j]}" for k in range(2)]
+        cierre = f"{' + '.join(f'({a[i][k] * b[k][j]})' for k in range(2))} = {esperado}"
+        comprobacion = t(idioma, f"la matriz completa es A·B = {_matriz_txt(producto)}.", f"the full matrix is A·B = {_matriz_txt(producto)}.")
+        respuesta = str(esperado)
+    elif modo == "det2":
+        a = [[rng.randint(-6, 9) for _ in range(2)] for _ in range(2)]
+        esperado = a[0][0] * a[1][1] - a[0][1] * a[1][0]
+        instruccion = t(idioma, f"Calcula el determinante de {_matriz_txt(a)} (lista de filas).", f"Compute the determinant of {_matriz_txt(a)} (list of rows).")
+        regla = "det = a·d − b·c."
+        lineas = [f"{a[0][0]} × {a[1][1]} = {a[0][0] * a[1][1]}", f"{a[0][1]} × {a[1][0]} = {a[0][1] * a[1][0]}"]
+        cierre = f"{a[0][0] * a[1][1]} − ({a[0][1] * a[1][0]}) = {esperado}"
+        comprobacion = t(idioma, f"{'la matriz es singular (filas proporcionales)' if esperado == 0 else 'un determinante distinto de 0 significa que la matriz es invertible'}; intercambiar las filas cambia el signo: {-esperado}.", f"{'the matrix is singular (proportional rows)' if esperado == 0 else 'a non-zero determinant means the matrix is invertible'}; swapping the rows flips the sign: {-esperado}.")
+        respuesta = str(esperado)
+    elif modo == "det3":
+        a = [[rng.randint(-3, 5) for _ in range(3)] for _ in range(3)]
+        sarrus = (a[0][0] * a[1][1] * a[2][2] + a[0][1] * a[1][2] * a[2][0] + a[0][2] * a[1][0] * a[2][1]
+                  - a[0][2] * a[1][1] * a[2][0] - a[0][0] * a[1][2] * a[2][1] - a[0][1] * a[1][0] * a[2][2])
+        menores = [a[1][1] * a[2][2] - a[1][2] * a[2][1], a[1][0] * a[2][2] - a[1][2] * a[2][0], a[1][0] * a[2][1] - a[1][1] * a[2][0]]
+        cofactores = a[0][0] * menores[0] - a[0][1] * menores[1] + a[0][2] * menores[2]
+        _exigir(sarrus == cofactores, "det3: Sarrus ≠ cofactores")
+        esperado = cofactores
+        instruccion = t(idioma, f"Calcula el determinante de la matriz 3×3 {_matriz_txt(a)} (lista de filas).", f"Compute the determinant of the 3×3 matrix {_matriz_txt(a)} (list of rows).")
+        regla = t(idioma, "Desarrollo por la primera fila: det = a₀₀·M₀₀ − a₀₁·M₀₁ + a₀₂·M₀₂, con M los determinantes 2×2 que quedan al tapar fila 0 y la columna correspondiente.", "Expansion along the first row: det = a₀₀·M₀₀ − a₀₁·M₀₁ + a₀₂·M₀₂, where M are the 2×2 determinants left after removing row 0 and the matching column.")
+        lineas = [f"M₀₀ = {a[1][1]}·{a[2][2]} − {a[1][2]}·{a[2][1]} = {menores[0]}", f"M₀₁ = {a[1][0]}·{a[2][2]} − {a[1][2]}·{a[2][0]} = {menores[1]}", f"M₀₂ = {a[1][0]}·{a[2][1]} − {a[1][1]}·{a[2][0]} = {menores[2]}"]
+        cierre = f"{a[0][0]}·({menores[0]}) − {a[0][1]}·({menores[1]}) + {a[0][2]}·({menores[2]}) = {esperado}"
+        comprobacion = t(idioma, f"la regla de Sarrus da también {sarrus}.", f"Sarrus' rule also gives {sarrus}.")
+        respuesta = str(esperado)
+    elif modo == "transpuesta":
+        filas, columnas = rng.randint(2, 3), rng.randint(2, 4)
+        a = [[rng.randint(0, 20) for _ in range(columnas)] for _ in range(filas)]
+        i, j = rng.randrange(columnas), rng.randrange(filas)
+        esperado = a[j][i]
+        instruccion = t(idioma, f"Si A = {_matriz_txt(a)} (lista de filas, {filas}×{columnas}), ¿qué valor ocupa la fila {i} y columna {j} de la transpuesta Aᵀ (índices desde 0)?", f"If A = {_matriz_txt(a)} (list of rows, {filas}×{columnas}), which value sits at row {i}, column {j} of the transpose Aᵀ (0-based indexes)?")
+        regla = t(idioma, f"Aᵀ[i][j] = A[j][i]; la transpuesta es {columnas}×{filas}.", f"Aᵀ[i][j] = A[j][i]; the transpose is {columnas}×{filas}.")
+        lineas = [f"Aᵀ[{i}][{j}] = A[{j}][{i}] = {esperado}"]
+        cierre = str(esperado)
+        comprobacion = t(idioma, f"la fila {j} de A es {_lista(a[j])} y su elemento {i} es {esperado}.", f"row {j} of A is {_lista(a[j])} and its element {i} is {esperado}.")
+        respuesta = str(esperado)
+    else:
+        u, v = [rng.randint(0, 6) for _ in range(3)], [rng.randint(0, 6) for _ in range(3)]
+        if not any(u) or not any(v):
+            return None
+        punto = sum(a * b for a, b in zip(u, v))
+        nu, nv = math.sqrt(sum(a * a for a in u)), math.sqrt(sum(b * b for b in v))
+        coseno = punto / (nu * nv)
+        respuesta = f"{coseno:.3f}".rstrip("0").rstrip(".")
+        instruccion = t(idioma, f"Calcula la similitud coseno entre los vectores {_lista(u)} y {_lista(v)}. Redondea a tres decimales.", f"Compute the cosine similarity between the vectors {_lista(u)} and {_lista(v)}. Round to three decimals.")
+        regla = t(idioma, "cos θ = (u · v) / (‖u‖ ‖v‖).", "cos θ = (u · v) / (‖u‖ ‖v‖).")
+        lineas = [f"u · v = {punto}", f"‖u‖ = √{sum(a * a for a in u)} ≈ {nu:.4f}", f"‖v‖ = √{sum(b * b for b in v)} ≈ {nv:.4f}"]
+        cierre = f"{punto} / ({nu:.4f} × {nv:.4f}) ≈ {respuesta}"
+        comprobacion = t(idioma, "el valor está en [0, 1] porque todas las componentes son no negativas.", "the value lies in [0, 1] because all components are non-negative.")
+        esperado = respuesta
+    pasos = regla + "\n\n" + _enumerar(lineas) + f"\n\n{t(idioma, 'Resultado', 'Result')}: {cierre}.\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "vectores_matrices")
+
+
+# --- 43. Estadística descriptiva -------------------------------------------------------------------
+
+
+def estadistica(rng: random.Random, idioma: str) -> Problema | None:
+    datos = [rng.randint(1, 100) for _ in range(rng.randint(6, 10))]
+    ordenados = sorted(datos)
+    n = len(datos)
+    modo = rng.choice(("media", "mediana", "moda", "varianza", "percentil"))
+    contexto = t(idioma, f"Latencias medidas (ms): {_lista(datos)}.", f"Measured latencies (ms): {_lista(datos)}.")
+    if modo == "media":
+        media = Fraction(sum(datos), n)
+        respuesta = redondeo_seguro(media, 2)
+        if respuesta is None:
+            return None
+        pregunta = t(idioma, "¿Cuál es la media? Redondea a dos decimales si hace falta.", "What is the mean? Round to two decimals if needed.")
+        lineas = [f"{t(idioma, 'Suma', 'Sum')}: {' + '.join(map(str, datos))} = {sum(datos)}.", f"{sum(datos)} / {n} = {_num(media)}."]
+        comprobacion = t(idioma, f"la media está entre el mínimo {ordenados[0]} y el máximo {ordenados[-1]}.", f"the mean lies between the minimum {ordenados[0]} and the maximum {ordenados[-1]}.")
+    elif modo == "mediana":
+        mediana = Fraction(ordenados[n // 2]) if n % 2 else Fraction(ordenados[n // 2 - 1] + ordenados[n // 2], 2)
+        respuesta = _num(mediana)
+        pregunta = t(idioma, "¿Cuál es la mediana?", "What is the median?")
+        lineas = [t(idioma, f"Ordenados: {_lista(ordenados)} ({n} valores).", f"Sorted: {_lista(ordenados)} ({n} values).")]
+        if n % 2:
+            lineas.append(t(idioma, f"n impar: el valor central es la posición {n // 2 + 1}: {ordenados[n // 2]}.", f"n odd: the middle value is position {n // 2 + 1}: {ordenados[n // 2]}."))
+        else:
+            lineas.append(t(idioma, f"n par: media de las posiciones {n // 2} y {n // 2 + 1}: ({ordenados[n // 2 - 1]} + {ordenados[n // 2]}) / 2 = {respuesta}.", f"n even: average of positions {n // 2} and {n // 2 + 1}: ({ordenados[n // 2 - 1]} + {ordenados[n // 2]}) / 2 = {respuesta}."))
+        comprobacion = t(idioma, f"hay {sum(1 for x in datos if Fraction(x) < mediana)} valores por debajo y {sum(1 for x in datos if Fraction(x) > mediana)} por encima.", f"{sum(1 for x in datos if Fraction(x) < mediana)} values lie below and {sum(1 for x in datos if Fraction(x) > mediana)} above.")
+    elif modo == "moda":
+        datos = datos[:-2] + [datos[0], datos[0]]
+        rng.shuffle(datos)
+        cuenta: dict[int, int] = {}
+        for x in datos:
+            cuenta[x] = cuenta.get(x, 0) + 1
+        maximo = max(cuenta.values())
+        if sum(1 for c in cuenta.values() if c == maximo) != 1:
+            return None
+        moda = next(x for x, c in cuenta.items() if c == maximo)
+        respuesta = str(moda)
+        contexto = t(idioma, f"Códigos de estado observados: {_lista(datos)}.", f"Observed status codes: {_lista(datos)}.")
+        pregunta = t(idioma, "¿Cuál es la moda (el valor más frecuente)?", "What is the mode (the most frequent value)?")
+        lineas = [f"{x}: {c}" for x, c in sorted(cuenta.items())]
+        comprobacion = t(idioma, f"{moda} aparece {maximo} veces y ningún otro valor llega a {maximo}.", f"{moda} appears {maximo} times and no other value reaches {maximo}.")
+    elif modo == "varianza":
+        media = Fraction(sum(datos), n)
+        varianza = Fraction(sum((Fraction(x) - media) ** 2 for x in datos), n)
+        respuesta = redondeo_seguro(varianza, 2)
+        if respuesta is None:
+            return None
+        pregunta = t(idioma, "¿Cuál es la varianza poblacional (dividiendo entre n)? Redondea a dos decimales.", "What is the population variance (dividing by n)? Round to two decimals.")
+        lineas = [f"{t(idioma, 'Media', 'Mean')}: {sum(datos)} / {n} = {_num(media)}."]
+        lineas += [f"({x} − {_num(media)})² = {_num((Fraction(x) - media) ** 2)}" for x in datos]
+        lineas.append(f"{t(idioma, 'Suma', 'Sum')} / {n} = {_num(sum((Fraction(x) - media) ** 2 for x in datos))} / {n} ≈ {respuesta}.")
+        comprobacion = t(idioma, f"atajo E[x²] − media²: {_num(Fraction(sum(x * x for x in datos), n))} − {_num(media ** 2)} = {_num(Fraction(sum(x * x for x in datos), n) - media ** 2)}.", f"shortcut E[x²] − mean²: {_num(Fraction(sum(x * x for x in datos), n))} − {_num(media ** 2)} = {_num(Fraction(sum(x * x for x in datos), n) - media ** 2)}.")
+    else:
+        p = rng.choice((50, 90, 95, 99))
+        indice = math.ceil(p / 100 * n)
+        respuesta = str(ordenados[indice - 1])
+        pregunta = t(idioma, f"¿Cuál es el percentil {p} con el método del rango más cercano (el valor en la posición ⌈p/100 × n⌉ de la lista ordenada)?", f"What is the {p}th percentile using the nearest-rank method (the value at position ⌈p/100 × n⌉ of the sorted list)?")
+        lineas = [t(idioma, f"Ordenados: {_lista(ordenados)}.", f"Sorted: {_lista(ordenados)}."), f"⌈{p}/100 × {n}⌉ = ⌈{_num(Fraction(p * n, 100))}⌉ = {indice}.", t(idioma, f"La posición {indice} vale {respuesta}.", f"Position {indice} holds {respuesta}.")]
+        comprobacion = t(idioma, f"al menos el {p} % de los valores ({indice} de {n}) son ≤ {respuesta}.", f"at least {p} % of the values ({indice} of {n}) are ≤ {respuesta}.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(f"{contexto} {pregunta}", pasos, respuesta, "estadistica")
+
+
+# --- 44. Métricas de clasificación -----------------------------------------------------------------
+
+
+def metricas_ml(rng: random.Random, idioma: str) -> Problema | None:
+    tp, fp, fn, tn = (rng.randint(1, 120) for _ in range(4))
+    modo = rng.choice(("precision", "recall", "f1", "exactitud", "especificidad", "particion"))
+    contexto = t(idioma, f"Matriz de confusión de un clasificador binario: VP = {tp}, FP = {fp}, FN = {fn}, VN = {tn}.", f"Confusion matrix of a binary classifier: TP = {tp}, FP = {fp}, FN = {fn}, TN = {tn}.")
+    if modo == "particion":
+        total = rng.choice((1000, 1250, 2000, 3600, 5000, 7500, 12000))
+        entrenamiento, validacion = total * 8 // 10, total // 10
+        prueba = total - entrenamiento - validacion
+        objetivo = rng.choice(("entrenamiento", "validacion", "prueba"))
+        valores = {"entrenamiento": entrenamiento, "validacion": validacion, "prueba": prueba}
+        nombres = {"entrenamiento": t(idioma, "entrenamiento", "training"), "validacion": t(idioma, "validación", "validation"), "prueba": t(idioma, "prueba", "test")}
+        instruccion = t(idioma, f"Un dataset de {total} ejemplos se parte 80/10/10 (entrenamiento/validación/prueba), redondeando hacia abajo los dos primeros y dando el resto a prueba. ¿Cuántos ejemplos tiene el conjunto de {nombres[objetivo]}?", f"A dataset of {total} examples is split 80/10/10 (training/validation/test), rounding the first two down and giving the remainder to test. How many examples does the {nombres[objetivo]} set have?")
+        lineas = [f"{t(idioma, 'Entrenamiento', 'Training')}: ⌊0.8 × {total}⌋ = {entrenamiento}.", f"{t(idioma, 'Validación', 'Validation')}: ⌊0.1 × {total}⌋ = {validacion}.", f"{t(idioma, 'Prueba', 'Test')}: {total} − {entrenamiento} − {validacion} = {prueba}."]
+        pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {entrenamiento} + {validacion} + {prueba} = {total}."
+        return Problema(instruccion, pasos, str(valores[objetivo]), "metricas_ml")
+    if modo == "precision":
+        valor = Fraction(tp, tp + fp)
+        formula, cuenta = "VP / (VP + FP)", f"{tp} / ({tp} + {fp}) = {tp} / {tp + fp}"
+        nombre = t(idioma, "la precisión", "the precision")
+        significado = t(idioma, "de los positivos predichos, cuántos lo eran de verdad", "of the predicted positives, how many really were")
+    elif modo == "recall":
+        valor = Fraction(tp, tp + fn)
+        formula, cuenta = "VP / (VP + FN)", f"{tp} / ({tp} + {fn}) = {tp} / {tp + fn}"
+        nombre = t(idioma, "la exhaustividad (recall)", "the recall")
+        significado = t(idioma, "de los positivos reales, cuántos se detectaron", "of the real positives, how many were detected")
+    elif modo == "f1":
+        valor = Fraction(2 * tp, 2 * tp + fp + fn)
+        formula, cuenta = "2·VP / (2·VP + FP + FN)", f"2 × {tp} / (2 × {tp} + {fp} + {fn}) = {2 * tp} / {2 * tp + fp + fn}"
+        nombre = "F1"
+        significado = t(idioma, "media armónica de precisión y recall", "harmonic mean of precision and recall")
+    elif modo == "exactitud":
+        valor = Fraction(tp + tn, tp + fp + fn + tn)
+        formula, cuenta = "(VP + VN) / total", f"({tp} + {tn}) / {tp + fp + fn + tn} = {tp + tn} / {tp + fp + fn + tn}"
+        nombre = t(idioma, "la exactitud (accuracy)", "the accuracy")
+        significado = t(idioma, "fracción de predicciones correctas", "fraction of correct predictions")
+    else:
+        valor = Fraction(tn, tn + fp)
+        formula, cuenta = "VN / (VN + FP)", f"{tn} / ({tn} + {fp}) = {tn} / {tn + fp}"
+        nombre = t(idioma, "la especificidad", "the specificity")
+        significado = t(idioma, "de los negativos reales, cuántos se clasificaron como negativos", "of the real negatives, how many were classified as negative")
+    respuesta = redondeo_seguro(valor, 3)
+    if respuesta is None:
+        return None
+    instruccion = f"{contexto} " + t(idioma, f"Calcula {nombre}. Redondea a tres decimales.", f"Compute {nombre}. Round to three decimals.")
+    lineas = [f"{nombre[0].upper() + nombre[1:]} = {formula} ({significado}).", f"{cuenta} ≈ {respuesta}."]
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: " + t(idioma, f"el valor está en [0, 1]; en porcentaje, {_num(valor * 100) if exacto(valor * 100) else redondear(valor * 100, 1)} %.", f"the value lies in [0, 1]; as a percentage, {_num(valor * 100) if exacto(valor * 100) else redondear(valor * 100, 1)} %.")
+    return Problema(instruccion, pasos, respuesta, "metricas_ml")
+
+
+# --- 45. Tamaño de redes neuronales ----------------------------------------------------------------
+
+
+def redes_neuronales(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("densa", "conv_params", "conv_salida", "mlp", "flops"))
+    if modo == "densa":
+        entrada, salida = rng.choice((64, 128, 256, 512, 784, 1024)), rng.choice((10, 32, 64, 128, 256, 512))
+        esperado = entrada * salida + salida
+        instruccion = t(idioma, f"¿Cuántos parámetros entrenables tiene una capa densa (lineal) con {entrada} entradas y {salida} salidas, incluido el sesgo?", f"How many trainable parameters does a dense (linear) layer with {entrada} inputs and {salida} outputs have, including the bias?")
+        lineas = [f"{t(idioma, 'Pesos', 'Weights')}: {entrada} × {salida} = {entrada * salida}.", f"{t(idioma, 'Sesgos', 'Biases')}: {salida}.", f"{entrada * salida} + {salida} = {esperado}."]
+        comprobacion = t(idioma, f"equivale a {salida} × ({entrada} + 1) = {esperado}: cada neurona de salida tiene {entrada} pesos y un sesgo.", f"it equals {salida} × ({entrada} + 1) = {esperado}: each output neuron has {entrada} weights and one bias.")
+    elif modo == "conv_params":
+        k, cin, cout = rng.choice((1, 3, 5, 7)), rng.choice((1, 3, 16, 32, 64)), rng.choice((8, 16, 32, 64, 128))
+        esperado = k * k * cin * cout + cout
+        instruccion = t(idioma, f"¿Cuántos parámetros tiene una convolución 2D con núcleo {k}×{k}, {cin} canales de entrada y {cout} de salida, con sesgo?", f"How many parameters does a 2D convolution with a {k}×{k} kernel, {cin} input channels and {cout} output channels have, with bias?")
+        lineas = [f"{t(idioma, 'Cada filtro', 'Each filter')}: {k} × {k} × {cin} = {k * k * cin} {t(idioma, 'pesos', 'weights')}.", f"{cout} {t(idioma, 'filtros', 'filters')}: {k * k * cin} × {cout} = {k * k * cin * cout}.", f"+ {cout} {t(idioma, 'sesgos', 'biases')} = {esperado}."]
+        comprobacion = t(idioma, "no depende del tamaño de la imagen: los pesos se comparten en todas las posiciones.", "it does not depend on the image size: the weights are shared across all positions.")
+    elif modo == "conv_salida":
+        n, k, s, p = rng.choice((28, 32, 64, 128, 224)), rng.choice((3, 5, 7)), rng.choice((1, 2)), rng.choice((0, 1, 2))
+        esperado = (n + 2 * p - k) // s + 1
+        instruccion = t(idioma, f"Una convolución con núcleo {k}, stride {s} y padding {p} se aplica a una entrada de {n}×{n}. ¿Cuál es el ancho (en píxeles) de la salida?", f"A convolution with kernel {k}, stride {s} and padding {p} is applied to a {n}×{n} input. What is the width (in pixels) of the output?")
+        lineas = [t(idioma, "Fórmula: ⌊(n + 2p − k) / s⌋ + 1.", "Formula: ⌊(n + 2p − k) / s⌋ + 1."), f"({n} + 2 × {p} − {k}) / {s} = {n + 2 * p - k} / {s} → ⌊{_num(Fraction(n + 2 * p - k, s))}⌋ + 1 = {esperado}."]
+        comprobacion = t(idioma, f"la última ventana empieza en la posición {(esperado - 1) * s} de la entrada con padding ({n + 2 * p} de ancho) y termina en {(esperado - 1) * s + k - 1} ≤ {n + 2 * p - 1}.", f"the last window starts at position {(esperado - 1) * s} of the padded input ({n + 2 * p} wide) and ends at {(esperado - 1) * s + k - 1} ≤ {n + 2 * p - 1}.")
+    elif modo == "mlp":
+        capas = [rng.choice((784, 512, 256, 128))] + [rng.choice((256, 128, 64, 32)) for _ in range(rng.randint(1, 2))] + [rng.choice((10, 2, 1))]
+        parciales = [capas[i] * capas[i + 1] + capas[i + 1] for i in range(len(capas) - 1)]
+        esperado = sum(parciales)
+        instruccion = t(idioma, f"Un MLP tiene capas de tamaños {' → '.join(map(str, capas))} (lineales con sesgo). ¿Cuántos parámetros entrenables tiene en total?", f"An MLP has layers of sizes {' → '.join(map(str, capas))} (linear with bias). How many trainable parameters does it have in total?")
+        lineas = [f"{capas[i]} → {capas[i + 1]}: {capas[i]} × {capas[i + 1]} + {capas[i + 1]} = {parciales[i]}" for i in range(len(capas) - 1)]
+        lineas.append(f"{' + '.join(map(str, parciales))} = {esperado}.")
+        comprobacion = t(idioma, f"en float32 ocupan {esperado} × 4 = {esperado * 4} bytes ≈ {redondear(Fraction(esperado * 4, 10**6), 2)} MB.", f"in float32 they take {esperado} × 4 = {esperado * 4} bytes ≈ {redondear(Fraction(esperado * 4, 10**6), 2)} MB.")
+    else:
+        m, n, k = rng.choice((64, 128, 256, 512)), rng.choice((256, 512, 1024, 4096)), rng.choice((256, 512, 1024, 4096))
+        esperado = 2 * m * n * k
+        instruccion = t(idioma, f"¿Cuántas operaciones de coma flotante (FLOPs, contando una multiplicación y una suma como dos) hace el producto de una matriz {m}×{n} por otra {n}×{k}?", f"How many floating-point operations (FLOPs, counting a multiply and an add as two) does the product of an {m}×{n} matrix by an {n}×{k} matrix take?")
+        lineas = [t(idioma, f"La salida tiene {m} × {k} = {m * k} elementos.", f"The output has {m} × {k} = {m * k} elements."), t(idioma, f"Cada uno es un producto escalar de longitud {n}: {n} multiplicaciones y {n} sumas = {2 * n} FLOPs.", f"Each is a dot product of length {n}: {n} multiplies and {n} adds = {2 * n} FLOPs."), f"{m * k} × {2 * n} = {esperado}."]
+        comprobacion = t(idioma, f"2·m·n·k = 2 × {m} × {n} × {k} = {esperado} ≈ {redondear(Fraction(esperado, 10**9), 2)} GFLOP.", f"2·m·n·k = 2 × {m} × {n} × {k} = {esperado} ≈ {redondear(Fraction(esperado, 10**9), 2)} GFLOP.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(esperado), "redes_neuronales")
+
+
+# --- 46. Memoria de modelos de lenguaje -------------------------------------------------------------
+
+PRECISIONES = {"fp32": 4, "fp16": 2, "bf16": 2, "int8": 1}
+
+
+def llm_memoria(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("pesos", "nf4", "kv_cache", "tokens_s", "lora", "entrenamiento"))
+    if modo == "pesos":
+        params = rng.choice((1, 3, 4, 7, 8, 13, 14, 32, 70))
+        precision = rng.choice(sorted(PRECISIONES))
+        bytes_param = PRECISIONES[precision]
+        esperado = params * bytes_param
+        instruccion = t(idioma, f"¿Cuántos GB (1 GB = 10^9 bytes) ocupan los pesos de un modelo de {params} mil millones de parámetros almacenado en {precision}?", f"How many GB (1 GB = 10^9 bytes) do the weights of a {params}-billion-parameter model stored in {precision} take?")
+        lineas = [t(idioma, f"{precision} usa {bytes_param} byte(s) por parámetro.", f"{precision} uses {bytes_param} byte(s) per parameter."), f"{params} × 10^9 × {bytes_param} = {esperado} × 10^9 bytes = {esperado} GB."]
+        comprobacion = t(idioma, f"en GiB (2^30 bytes) serían ≈ {redondear(Fraction(esperado * 10**9, 2**30), 2)}; cambia la unidad, no la cantidad de bytes.", f"in GiB (2^30 bytes) it would be ≈ {redondear(Fraction(esperado * 10**9, 2**30), 2)}; the unit changes, the byte count does not.")
+        respuesta = str(esperado)
+    elif modo == "nf4":
+        params = rng.choice((3, 4, 7, 8, 13, 14, 32, 70))
+        valor = Fraction(params, 2)
+        instruccion = t(idioma, f"Un modelo de {params} mil millones de parámetros se cuantiza a 4 bits (NF4). Ignorando los factores de escala, ¿cuántos GB (10^9 bytes) ocupan los pesos?", f"A {params}-billion-parameter model is quantised to 4 bits (NF4). Ignoring the scale factors, how many GB (10^9 bytes) do the weights take?")
+        lineas = [t(idioma, "4 bits = 0.5 bytes por parámetro.", "4 bits = 0.5 bytes per parameter."), f"{params} × 10^9 × 0.5 = {_num(valor)} × 10^9 bytes = {_num(valor)} GB."]
+        comprobacion = t(idioma, f"frente a fp16 ({params * 2} GB) es una reducción de 4×.", f"compared with fp16 ({params * 2} GB) that is a 4× reduction.")
+        respuesta = _num(valor)
+    elif modo == "kv_cache":
+        capas, cabezas, dim, tokens = rng.choice((24, 28, 32, 40, 48)), rng.choice((4, 8, 16, 32)), rng.choice((64, 128)), rng.choice((1024, 2048, 4096, 8192))
+        por_token_capa = 2 * cabezas * dim * 2
+        total = por_token_capa * capas * tokens
+        _exigir(total % 2**20 == 0 and total == 2 * capas * cabezas * dim * 2 * tokens, "kv cache")
+        esperado = total // 2**20
+        instruccion = t(idioma, f"Un modelo tiene {capas} capas, {cabezas} cabezas de clave/valor y dimensión de cabeza {dim}; la caché KV se guarda en fp16. ¿Cuántos MiB ocupa la caché para un contexto de {tokens} tokens?", f"A model has {capas} layers, {cabezas} key/value heads and head dimension {dim}; the KV cache is kept in fp16. How many MiB does the cache take for a {tokens}-token context?")
+        lineas = [t(idioma, f"Por token y capa: 2 (K y V) × {cabezas} × {dim} × 2 bytes = {por_token_capa} bytes.", f"Per token and layer: 2 (K and V) × {cabezas} × {dim} × 2 bytes = {por_token_capa} bytes."), t(idioma, f"Por token: {por_token_capa} × {capas} capas = {por_token_capa * capas} bytes.", f"Per token: {por_token_capa} × {capas} layers = {por_token_capa * capas} bytes."), f"{por_token_capa * capas} × {tokens} = {total} bytes = {total} / 2^20 = {esperado} MiB."]
+        comprobacion = t(idioma, f"doblar el contexto doblaría la caché ({2 * esperado} MiB): crece linealmente con los tokens.", f"doubling the context would double the cache ({2 * esperado} MiB): it grows linearly with the tokens.")
+        respuesta = str(esperado)
+    elif modo == "tokens_s":
+        params, bytes_param = rng.choice((3, 7, 8, 13, 14, 32, 70)), rng.choice((2, 1))
+        ancho = rng.choice((300, 400, 500, 600, 800, 900, 1000, 2000))
+        pesos = params * bytes_param
+        valor = Fraction(ancho, pesos)
+        respuesta = redondeo_seguro(valor, 1)
+        if respuesta is None:
+            return None
+        precision = "fp16" if bytes_param == 2 else "int8"
+        instruccion = t(idioma, f"Una GPU con {ancho} GB/s de ancho de banda de memoria genera texto con un modelo de {params} mil millones de parámetros en {precision}. Si cada token requiere leer todos los pesos una vez y el límite es el ancho de banda, ¿cuántos tokens por segundo como máximo? Redondea a un decimal.", f"A GPU with {ancho} GB/s of memory bandwidth generates text with a {params}-billion-parameter model in {precision}. If each token requires reading all the weights once and bandwidth is the limit, how many tokens per second at most? Round to one decimal.")
+        lineas = [t(idioma, f"Pesos: {params} × {bytes_param} = {pesos} GB.", f"Weights: {params} × {bytes_param} = {pesos} GB."), f"{ancho} GB/s / {pesos} GB = {_num(valor)} tokens/s ≈ {respuesta}."]
+        comprobacion = t(idioma, f"cada token tarda al menos {pesos} / {ancho} = {redondear(Fraction(pesos * 1000, ancho), 1)} ms en leer los pesos.", f"each token needs at least {pesos} / {ancho} = {redondear(Fraction(pesos * 1000, ancho), 1)} ms to read the weights.")
+    elif modo == "lora":
+        entrada, salida, rango = rng.choice((1024, 2048, 4096)), rng.choice((1024, 2048, 4096, 11008)), rng.choice((4, 8, 16, 32, 64))
+        capas, proyecciones = rng.choice((24, 28, 32)), rng.choice((1, 2, 4))
+        por_matriz = rango * (entrada + salida)
+        esperado = por_matriz * capas * proyecciones
+        instruccion = t(idioma, f"Se aplica LoRA de rango {rango} a {proyecciones} matriz(es) de {entrada}×{salida} en cada una de {capas} capas. ¿Cuántos parámetros entrenables añade LoRA en total (A y B, sin sesgos)?", f"LoRA of rank {rango} is applied to {proyecciones} matrix(es) of {entrada}×{salida} in each of {capas} layers. How many trainable parameters does LoRA add in total (A and B, no biases)?")
+        lineas = [t(idioma, f"Por matriz: A es {rango}×{entrada} y B es {salida}×{rango} → {rango} × ({entrada} + {salida}) = {por_matriz}.", f"Per matrix: A is {rango}×{entrada} and B is {salida}×{rango} → {rango} × ({entrada} + {salida}) = {por_matriz}."), f"{por_matriz} × {proyecciones} × {capas} = {esperado}."]
+        completo = entrada * salida * capas * proyecciones
+        comprobacion = t(idioma, f"las matrices completas tienen {completo} parámetros; LoRA entrena el {redondear(Fraction(esperado * 100, completo), 2)} %.", f"the full matrices have {completo} parameters; LoRA trains {redondear(Fraction(esperado * 100, completo), 2)} % of that.")
+        respuesta = str(esperado)
+    else:
+        params = rng.choice((1, 3, 7, 8, 13))
+        esperado = params * 16
+        instruccion = t(idioma, f"Entrenamiento completo con precisión mixta y Adam: pesos y gradientes en fp16 (2 bytes cada uno) más copia maestra de los pesos y los dos momentos de Adam en fp32 (4 bytes cada uno). ¿Cuántos GB (10^9 bytes) de memoria ocupan esos estados para un modelo de {params} mil millones de parámetros, sin contar activaciones?", f"Full training with mixed precision and Adam: fp16 weights and gradients (2 bytes each) plus an fp32 master copy of the weights and Adam's two moments (4 bytes each). How many GB (10^9 bytes) do those states take for a {params}-billion-parameter model, ignoring activations?")
+        lineas = [t(idioma, "Por parámetro: 2 + 2 + 4 + 4 + 4 = 16 bytes.", "Per parameter: 2 + 2 + 4 + 4 + 4 = 16 bytes."), f"{params} × 10^9 × 16 = {esperado} × 10^9 bytes = {esperado} GB."]
+        comprobacion = t(idioma, f"son 8× los {params * 2} GB de los pesos en fp16: por eso el ajuste completo necesita mucha más memoria que la inferencia.", f"that is 8× the {params * 2} GB of fp16 weights: this is why full fine-tuning needs far more memory than inference.")
+        respuesta = str(esperado)
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "llm_memoria")
+
+
+# --- 47. Limitadores de tasa -----------------------------------------------------------------------
+
+
+def limitador_tasa(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("cubo", "ventana_fija", "maximo"))
+    if modo == "cubo":
+        capacidad, tasa = rng.randint(2, 5), rng.choice((1, 1, 2))
+        llegadas = sorted(rng.choice(range(0, 10)) for _ in range(rng.randint(8, 12)))
+        tokens, ultimo, aceptadas, lineas = capacidad, 0, 0, []
+        for tiempo in llegadas:
+            tokens = min(capacidad, tokens + (tiempo - ultimo) * tasa)
+            ultimo = tiempo
+            disponibles = tokens
+            if tokens >= 1:
+                tokens -= 1
+                aceptadas += 1
+                marca = "✓"
+            else:
+                marca = "✗"
+            lineas.append(f"t = {tiempo} s: {t(idioma, 'tokens disponibles', 'tokens available')} {disponibles} → {marca}, {t(idioma, 'quedan', 'left')} {tokens}")
+        rechazadas = len(llegadas) - aceptadas
+        if rechazadas == 0:
+            return None
+        simulado, cubo = 0, capacidad
+        for segundo in range(max(llegadas) + 1):
+            if segundo:
+                cubo = min(capacidad, cubo + tasa)
+            for _ in [x for x in llegadas if x == segundo]:
+                if cubo >= 1:
+                    cubo -= 1
+                    simulado += 1
+        _exigir(simulado == aceptadas, "token bucket: simulación por segundos")
+        preguntar_rechazadas = rng.random() < 0.5
+        instruccion = t(idioma, f"Un limitador token bucket tiene capacidad {capacidad} y se rellena a {tasa} token(s) por segundo (empieza lleno en t = 0, el relleno se acumula de forma continua hasta la capacidad). Llegan peticiones de coste 1 en los instantes t = {', '.join(map(str, llegadas))} segundos. ¿Cuántas se {'rechazan' if preguntar_rechazadas else 'aceptan'}?", f"A token bucket limiter has capacity {capacidad} and refills at {tasa} token(s) per second (full at t = 0, refill accrues continuously up to the capacity). Requests of cost 1 arrive at t = {', '.join(map(str, llegadas))} seconds. How many are {'rejected' if preguntar_rechazadas else 'accepted'}?")
+        regla = t(idioma, "En cada llegada sumo los tokens rellenados desde la anterior (sin pasar de la capacidad); si hay al menos 1, la petición pasa y consume uno.", "At each arrival I add the tokens refilled since the previous one (capped at the capacity); if at least 1 is available, the request passes and consumes one.")
+        esperado = rechazadas if preguntar_rechazadas else aceptadas
+        comprobacion = t(idioma, f"{aceptadas} aceptadas + {rechazadas} rechazadas = {len(llegadas)} peticiones.", f"{aceptadas} accepted + {rechazadas} rejected = {len(llegadas)} requests.")
+    elif modo == "ventana_fija":
+        limite = rng.randint(2, 5)
+        llegadas = sorted(rng.choice(range(0, 180)) for _ in range(rng.randint(9, 14)))
+        ventanas: dict[int, int] = {}
+        for tiempo in llegadas:
+            ventanas[tiempo // 60] = ventanas.get(tiempo // 60, 0) + 1
+        rechazadas = sum(max(0, n - limite) for n in ventanas.values())
+        if rechazadas == 0:
+            return None
+        contador, ventana_actual, secuencial = 0, -1, 0
+        for tiempo in llegadas:
+            if tiempo // 60 != ventana_actual:
+                ventana_actual, contador = tiempo // 60, 0
+            contador += 1
+            if contador > limite:
+                secuencial += 1
+        _exigir(secuencial == rechazadas, "ventana fija")
+        instruccion = t(idioma, f"Un limitador de ventana fija admite {limite} peticiones por minuto (ventanas alineadas: [0, 60), [60, 120), …). Llegan peticiones en t = {', '.join(map(str, llegadas))} segundos. ¿Cuántas se rechazan?", f"A fixed-window limiter allows {limite} requests per minute (aligned windows: [0, 60), [60, 120), …). Requests arrive at t = {', '.join(map(str, llegadas))} seconds. How many are rejected?")
+        regla = t(idioma, "Agrupo por ventana (t // 60) y en cada una sobran las peticiones por encima del límite.", "I group by window (t // 60) and in each one the requests above the limit are rejected.")
+        lineas = [f"{t(idioma, 'ventana', 'window')} [{v * 60}, {v * 60 + 60}): {n} {t(idioma, 'peticiones', 'requests')} → {max(0, n - limite)} {t(idioma, 'rechazadas', 'rejected')}" for v, n in sorted(ventanas.items())]
+        esperado = rechazadas
+        comprobacion = f"{' + '.join(str(max(0, n - limite)) for _, n in sorted(ventanas.items()))} = {rechazadas}."
+    else:
+        capacidad, tasa, duracion = rng.choice((10, 20, 50, 100)), rng.choice((1, 2, 5, 10)), rng.choice((5, 10, 30, 60))
+        esperado = capacidad + tasa * duracion
+        instruccion = t(idioma, f"Un token bucket de capacidad {capacidad} se rellena a {tasa} tokens/s y está lleno. ¿Cuál es el número máximo de peticiones de coste 1 que puede aceptar en un intervalo de {duracion} segundos?", f"A token bucket of capacity {capacidad} refills at {tasa} tokens/s and is full. What is the maximum number of cost-1 requests it can accept within a {duracion}-second interval?")
+        regla = t(idioma, "El máximo es la ráfaga inicial (todo el cubo) más todo lo que se rellena durante el intervalo.", "The maximum is the initial burst (the whole bucket) plus everything refilled during the interval.")
+        lineas = [f"{capacidad} + {tasa} × {duracion} = {capacidad} + {tasa * duracion} = {esperado}"]
+        comprobacion = t(idioma, f"la tasa media sostenida a largo plazo es solo {tasa}/s; la ráfaga de {capacidad} se gasta una vez.", f"the long-run sustained rate is only {tasa}/s; the {capacidad} burst is spent once.")
+    pasos = regla + "\n\n" + _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(esperado), "limitador_tasa")
+
+
+# --- 48. Reintentos con espera exponencial ----------------------------------------------------------
+
+
+def backoff(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("total", "tope", "exito"))
+    if modo == "exito":
+        p_txt = rng.choice(("0.5", "0.4", "0.3", "0.25", "0.2", "0.15", "0.1", "0.05"))
+        intentos = rng.randint(2, 6)
+        p = Fraction(p_txt)
+        valor = 1 - p**intentos
+        respuesta = redondeo_seguro(valor, 4)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"Cada intento de una llamada falla de forma independiente con probabilidad {p_txt}. Con {intentos} intentos en total (el primero más los reintentos), ¿cuál es la probabilidad de que al menos uno tenga éxito? Redondea a cuatro decimales.", f"Each attempt of a call fails independently with probability {p_txt}. With {intentos} attempts in total (the first plus retries), what is the probability that at least one succeeds? Round to four decimals.")
+        lineas = [t(idioma, f"Fallan todos: {p_txt}^{intentos} = {_decimal_finito(p**intentos)}.", f"All fail: {p_txt}^{intentos} = {_decimal_finito(p**intentos)}."), f"1 − {_decimal_finito(p**intentos)} = {_decimal_finito(valor)} ≈ {respuesta}."]
+        pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: " + t(idioma, f"con un intento más la probabilidad subiría a {redondear(1 - p ** (intentos + 1), 4)}.", f"with one more attempt the probability would rise to {redondear(1 - p ** (intentos + 1), 4)}.")
+        return Problema(instruccion, pasos, respuesta, "backoff")
+    base = rng.choice((50, 100, 200, 250, 300, 500, 750, 1000))
+    intentos = rng.randint(3, 8)
+    tope = rng.choice((1000, 2000, 3000, 4000, 5000, 8000, 10000, 15000, 30000, 60000)) if modo == "tope" or rng.random() < 0.5 else None
+    esperas = [min(base * 2**i, tope) if tope else base * 2**i for i in range(intentos)]
+    if modo == "tope":
+        indice = next((i for i in range(intentos) if base * 2**i >= tope), None)
+        if indice is None or indice == 0:
+            return None
+        esperado = indice + 1
+        instruccion = t(idioma, f"Reintentos con espera exponencial: la primera espera es {base} ms y cada una dobla la anterior, con un tope de {tope} ms. ¿En qué número de reintento (1 = primero) la espera alcanza el tope por primera vez?", f"Exponential backoff: the first wait is {base} ms and each one doubles the previous, capped at {tope} ms. At which retry number (1 = first) does the wait first reach the cap?")
+        lineas = [f"{t(idioma, 'reintento', 'retry')} {i + 1}: {base} × 2^{i} = {base * 2**i} ms" + (f" → {t(idioma, 'tope', 'cap')} {tope}" if base * 2**i >= tope else "") for i in range(indice + 1)]
+        comprobacion = t(idioma, f"{base} × 2^{indice - 1} = {base * 2 ** (indice - 1)} < {tope} ≤ {base * 2**indice}.", f"{base} × 2^{indice - 1} = {base * 2 ** (indice - 1)} < {tope} ≤ {base * 2**indice}.")
+    else:
+        esperado = sum(esperas)
+        if tope is None:
+            _exigir(esperado == base * (2**intentos - 1), "backoff: suma geométrica")
+        instruccion = t(idioma, f"Una operación falla {intentos} veces seguidas; antes de cada reintento se espera con backoff exponencial: {base} ms la primera vez, doblando después{f', con un máximo de {tope} ms por espera' if tope else ''}. ¿Cuántos milisegundos se espera en total en los {intentos} reintentos?", f"An operation fails {intentos} times in a row; before each retry the client waits with exponential backoff: {base} ms the first time, doubling afterwards{f', capped at {tope} ms per wait' if tope else ''}. How many milliseconds are spent waiting in total over the {intentos} retries?")
+        lineas = [f"{t(idioma, 'espera', 'wait')} {i + 1}: {base} × 2^{i} = {base * 2**i} ms" + (f" → {t(idioma, 'tope', 'cap')} {tope}" if tope and base * 2**i > tope else "") for i in range(intentos)]
+        lineas.append(f"{' + '.join(map(str, esperas))} = {esperado} ms.")
+        comprobacion = t(idioma, f"sin tope la suma geométrica sería {base} × (2^{intentos} − 1) = {base * (2**intentos - 1)} ms.", f"without a cap the geometric sum would be {base} × (2^{intentos} − 1) = {base * (2**intentos - 1)} ms.") if tope else t(idioma, f"suma geométrica: {base} × (2^{intentos} − 1) = {esperado}; equivale a {_num(Fraction(esperado, 1000))} s.", f"geometric sum: {base} × (2^{intentos} − 1) = {esperado}; that is {_num(Fraction(esperado, 1000))} s.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(esperado), "backoff")
+
+
+# --- 49. Particionado, réplicas y quórums -----------------------------------------------------------
+
+
+def sharding_quorum(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("quorum_r", "fallos_escritura", "mayoria", "shard_crc", "rebalanceo", "por_nodo"))
+    if modo in ("quorum_r", "fallos_escritura"):
+        n = rng.randint(3, 9)
+        w = rng.randint(1, n)
+        if modo == "quorum_r":
+            esperado = n - w + 1
+            _exigir(esperado == min(r for r in range(1, n + 1) if r + w > n), "quórum R")
+            instruccion = t(idioma, f"Un almacén replica cada clave en N = {n} nodos y confirma una escritura cuando W = {w} réplicas la aceptan. ¿Cuál es el mínimo R (réplicas consultadas en una lectura) que garantiza leer siempre la última escritura?", f"A store replicates each key on N = {n} nodes and acknowledges a write once W = {w} replicas accept it. What is the minimum R (replicas queried on a read) that guarantees reading the latest write?")
+            lineas = [t(idioma, "Condición de solapamiento: R + W > N, así que R ≥ N − W + 1.", "Overlap condition: R + W > N, so R ≥ N − W + 1."), f"R = {n} − {w} + 1 = {esperado}."]
+            comprobacion = t(idioma, f"con R = {esperado}, R + W = {esperado + w} > {n}; con R = {esperado - 1} sería {esperado - 1 + w}, que no supera N.", f"with R = {esperado}, R + W = {esperado + w} > {n}; with R = {esperado - 1} it would be {esperado - 1 + w}, which does not exceed N.")
+        else:
+            esperado = n - w
+            instruccion = t(idioma, f"Con N = {n} réplicas y quórum de escritura W = {w}, ¿cuántos nodos pueden estar caídos a la vez sin que las escrituras dejen de confirmarse?", f"With N = {n} replicas and write quorum W = {w}, how many nodes can be down at once while writes still get acknowledged?")
+            lineas = [t(idioma, f"Hacen falta {w} nodos vivos; los otros {n} − {w} = {esperado} pueden fallar.", f"{w} live nodes are needed; the other {n} − {w} = {esperado} may fail.")]
+            comprobacion = t(idioma, f"con {esperado + 1} caídos quedarían {n - esperado - 1} < {w} y la escritura no alcanzaría el quórum.", f"with {esperado + 1} down only {n - esperado - 1} < {w} would remain and the write would not reach quorum.")
+    elif modo == "mayoria":
+        n = rng.choice((3, 4, 5, 6, 7, 8, 9, 11))
+        mayoria = n // 2 + 1
+        tolerados = n - mayoria
+        _exigir(tolerados == (n - 1) // 2, "mayoría")
+        pedir_tolerados = rng.random() < 0.6
+        esperado = tolerados if pedir_tolerados else mayoria
+        instruccion = t(idioma, f"Un clúster de consenso (estilo Raft) tiene {n} nodos y necesita mayoría estricta para elegir líder y confirmar entradas. ¿{'Cuántos nodos pueden fallar sin perder disponibilidad' if pedir_tolerados else 'Cuántos nodos forman la mayoría'}?", f"A consensus cluster (Raft-style) has {n} nodes and needs a strict majority to elect a leader and commit entries. {'How many nodes can fail without losing availability' if pedir_tolerados else 'How many nodes make a majority'}?")
+        lineas = [f"{t(idioma, 'Mayoría', 'Majority')}: ⌊{n} / 2⌋ + 1 = {mayoria}.", f"{t(idioma, 'Fallos tolerados', 'Tolerated failures')}: {n} − {mayoria} = {tolerados}."]
+        comprobacion = t(idioma, f"{'un clúster de ' + str(n + 1) + ' nodos toleraría los mismos ' + str((n) // 2) + ' fallos: por eso se usan tamaños impares' if n % 2 else 'con ' + str(n - 1) + ' nodos (impar) se toleran los mismos ' + str((n - 2) // 2) + ' fallos: el nodo extra no añade tolerancia'}.", f"{'a cluster of ' + str(n + 1) + ' nodes would tolerate the same ' + str(n // 2) + ' failures: this is why odd sizes are used' if n % 2 else 'with ' + str(n - 1) + ' nodes (odd) the same ' + str((n - 2) // 2) + ' failures are tolerated: the extra node adds no tolerance'}.")
+    elif modo == "shard_crc":
+        clave = f"{rng.choice(PALABRAS)}:{rng.randint(1, 9999)}"
+        crc = zlib.crc32(clave.encode("utf-8"))
+        n = rng.choice((3, 4, 5, 7, 8, 10, 12, 16))
+        esperado = crc % n
+        _exigir((crc // n) * n + esperado == crc, "shard crc")
+        instruccion = t(idioma, f"Las claves se reparten entre {n} shards con shard = crc32(clave) mod {n}. Si crc32(\"{clave}\") = {crc} (0x{crc:08x}), ¿a qué shard va la clave?", f"Keys are spread over {n} shards with shard = crc32(key) mod {n}. If crc32(\"{clave}\") = {crc} (0x{crc:08x}), which shard does the key go to?")
+        lineas = [f"{crc} / {n} = {crc // n} {t(idioma, 'resto', 'remainder')} {crc - (crc // n) * n}.", f"shard = {esperado}."]
+        comprobacion = f"{crc // n} × {n} + {esperado} = {crc}."
+    elif modo == "rebalanceo":
+        n, claves = rng.randint(2, 6), rng.choice((60, 100, 120, 200, 240))
+        periodo = n * (n + 1)
+        se_quedan = sum(1 for k in range(claves) if k % n == k % (n + 1))
+        formula = (claves // periodo) * n + min(claves % periodo, n)
+        _exigir(se_quedan == formula, "rebalanceo")
+        esperado = claves - se_quedan
+        instruccion = t(idioma, f"Un sistema asigna la clave k (enteros de 0 a {claves - 1}) al nodo k mod N. Al pasar de N = {n} a N = {n + 1} nodos, ¿cuántas claves cambian de nodo?", f"A system assigns key k (integers 0 to {claves - 1}) to node k mod N. When going from N = {n} to N = {n + 1} nodes, how many keys move to a different node?")
+        lineas = [t(idioma, f"k mod {n} = k mod {n + 1} solo si k mod {periodo} < {n} (ambos restos coinciden exactamente cuando k ≡ r mod {periodo} con r < {n}).", f"k mod {n} = k mod {n + 1} only if k mod {periodo} < {n} (both remainders agree exactly when k ≡ r mod {periodo} with r < {n})."), t(idioma, f"Claves que no se mueven: ⌊{claves} / {periodo}⌋ × {n} + min({claves} mod {periodo}, {n}) = {claves // periodo} × {n} + {min(claves % periodo, n)} = {se_quedan}.", f"Keys that stay: ⌊{claves} / {periodo}⌋ × {n} + min({claves} mod {periodo}, {n}) = {claves // periodo} × {n} + {min(claves % periodo, n)} = {se_quedan}."), f"{claves} − {se_quedan} = {esperado}."]
+        comprobacion = t(idioma, f"enumerando las {claves} claves se cuentan también {esperado}; con hashing consistente se moverían solo ≈ {claves // (n + 1)} (1/{n + 1} del total).", f"enumerating all {claves} keys also counts {esperado}; with consistent hashing only ≈ {claves // (n + 1)} would move (1/{n + 1} of the total).")
+    else:
+        datos, factor, nodos = rng.choice((600, 900, 1200, 1800, 2400, 3000, 4800)), rng.choice((2, 3)), rng.choice((3, 4, 5, 6, 8, 10, 12))
+        valor = Fraction(datos * factor, nodos)
+        respuesta = exacto(valor)
+        if respuesta is None:
+            return None
+        esperado = respuesta
+        instruccion = t(idioma, f"Un clúster de {nodos} nodos guarda {datos} GB de datos con factor de replicación {factor}, repartidos de forma uniforme. ¿Cuántos GB almacena cada nodo?", f"A cluster of {nodos} nodes stores {datos} GB of data with replication factor {factor}, spread evenly. How many GB does each node store?")
+        lineas = [f"{t(idioma, 'Total con réplicas', 'Total with replicas')}: {datos} × {factor} = {datos * factor} GB.", f"{datos * factor} / {nodos} = {respuesta} GB {t(idioma, 'por nodo', 'per node')}."]
+        comprobacion = t(idioma, f"{respuesta} × {nodos} = {datos * factor} GB, es decir, {factor} copias de {datos} GB.", f"{respuesta} × {nodos} = {datos * factor} GB, i.e. {factor} copies of {datos} GB.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(esperado), "sharding_quorum")
+
+
+# --- 50. Tuberías de shell sobre un archivo pequeño -------------------------------------------------
+
+NIVELES_LOG = ("info", "warn", "error", "debug")
+SERVICIOS_LOG = ("api", "auth", "db", "cache", "worker")
+MENSAJES_LOG = ("peticion recibida", "timeout al conectar", "reintento 2", "memoria baja", "sesion expirada", "disco al 90", "respuesta 200", "cola llena")
+_exigir(not any(palabra in mensaje for mensaje in MENSAJES_LOG for palabra in NIVELES_LOG + SERVICIOS_LOG), "los mensajes del log no deben contener niveles ni servicios (grep los contaría)")
+
+
+def _log_aleatorio(rng: random.Random) -> list[tuple[str, str, str]]:
+    return [(rng.choice(NIVELES_LOG), rng.choice(SERVICIOS_LOG), rng.choice(MENSAJES_LOG)) for _ in range(rng.randint(7, 11))]
+
+
+def shell_pipeline(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("grep_c", "grep_v_wc", "uniq_top", "awk_sum", "sort_u", "primer_error", "grep_pipe"))
+    if modo in ("awk_sum", "sort_u"):
+        filas = [(rng.choice(SERVICIOS_LOG), rng.randint(5, 900)) for _ in range(rng.randint(6, 10))]
+        contenido = "\n".join(f"{s},{ms}" for s, ms in filas)
+        archivo = "latencias.csv"
+        if modo == "awk_sum":
+            orden = f"awk -F, '{{s += $2}} END {{print s}}' {archivo}"
+            esperado = sum(ms for _, ms in filas)
+            _exigir(esperado == sum(int(linea.split(",")[1]) for linea in contenido.splitlines()), "awk")
+            regla = t(idioma, "awk separa cada línea por comas (-F,), acumula el segundo campo y al final imprime la suma.", "awk splits each line on commas (-F,), accumulates the second field and prints the sum at the end.")
+            lineas = [f"{s}: {ms}" for s, ms in filas]
+            cierre = f"{' + '.join(str(ms) for _, ms in filas)} = {esperado}"
+        else:
+            orden = f"cut -d, -f1 {archivo} | sort -u | wc -l"
+            distintos = sorted({s for s, _ in filas})
+            esperado = len(distintos)
+            _exigir(esperado == len({linea.split(",")[0] for linea in contenido.splitlines()}), "sort -u")
+            regla = t(idioma, "cut se queda con el primer campo (el servicio), sort -u ordena y elimina duplicados y wc -l cuenta las líneas resultantes.", "cut keeps the first field (the service), sort -u sorts and removes duplicates and wc -l counts the resulting lines.")
+            lineas = [t(idioma, f"Servicios distintos: {', '.join(distintos)}.", f"Distinct services: {', '.join(distintos)}.")]
+            cierre = str(esperado)
+    else:
+        registros = _log_aleatorio(rng)
+        archivo = "app.log"
+        contenido = "\n".join(f"2026-03-{3 + i // 4:02d} {8 + i % 12:02d}:{(i * 7) % 60:02d} {nivel} {servicio} {mensaje}" for i, (nivel, servicio, mensaje) in enumerate(registros))
+        if modo == "grep_c":
+            nivel = rng.choice(NIVELES_LOG)
+            orden = f"grep -c {nivel} {archivo}"
+            esperado = sum(1 for r in registros if r[0] == nivel)
+            _exigir(esperado == sum(1 for linea in contenido.splitlines() if nivel in linea), "grep -c")
+            regla = t(idioma, f"grep -c cuenta las líneas que contienen «{nivel}» (no las apariciones).", f"grep -c counts the lines containing \"{nivel}\" (not the occurrences).")
+            lineas = [f"{t(idioma, 'línea', 'line')} {i + 1}: {r[0]}" + (" ✓" if r[0] == nivel else "") for i, r in enumerate(registros)]
+            cierre = str(esperado)
+        elif modo == "grep_v_wc":
+            nivel = rng.choice(NIVELES_LOG)
+            orden = f"grep -v {nivel} {archivo} | wc -l"
+            esperado = sum(1 for r in registros if r[0] != nivel)
+            _exigir(esperado == len([linea for linea in contenido.splitlines() if nivel not in linea]), "grep -v")
+            regla = t(idioma, f"grep -v deja pasar las líneas que no contienen «{nivel}»; wc -l las cuenta.", f"grep -v passes the lines that do not contain \"{nivel}\"; wc -l counts them.")
+            lineas = [t(idioma, f"Líneas totales: {len(registros)}; con «{nivel}»: {len(registros) - esperado}.", f"Total lines: {len(registros)}; containing \"{nivel}\": {len(registros) - esperado}.")]
+            cierre = f"{len(registros)} − {len(registros) - esperado} = {esperado}"
+        elif modo == "uniq_top":
+            orden = f"cut -d' ' -f4 {archivo} | sort | uniq -c | sort -rn | head -1"
+            cuenta: dict[str, int] = {}
+            for r in registros:
+                cuenta[r[1]] = cuenta.get(r[1], 0) + 1
+            maximo = max(cuenta.values())
+            if sum(1 for c in cuenta.values() if c == maximo) != 1:
+                return None
+            esperado = next(s for s, c in sorted(cuenta.items()) if c == maximo)
+            regla = t(idioma, "El campo 4 (separado por espacios) es el servicio; sort | uniq -c cuenta cada valor, sort -rn ordena por el recuento descendente y head -1 deja el más frecuente.", "Field 4 (space-separated) is the service; sort | uniq -c counts each value, sort -rn orders by the count descending and head -1 keeps the most frequent.")
+            lineas = [f"{s}: {c}" for s, c in sorted(cuenta.items(), key=lambda par: (-par[1], par[0]))]
+            cierre = t(idioma, f"la primera línea de salida es «{maximo} {esperado}»; el servicio es {esperado}", f"the first output line is \"{maximo} {esperado}\"; the service is {esperado}")
+            instruccion = t(idioma, f"Contenido de `{archivo}`:\n\n{_bloque(contenido, 'text')}\n\n¿Qué servicio aparece en la salida de este comando?\n\n{_bloque(orden, 'bash')}", f"Contents of `{archivo}`:\n\n{_bloque(contenido, 'text')}\n\nWhich service appears in the output of this command?\n\n{_bloque(orden, 'bash')}")
+            pasos = regla + "\n\n" + _enumerar(lineas) + f"\n\n{t(idioma, 'Resultado', 'Result')}: {cierre}."
+            return Problema(instruccion, pasos, esperado, "shell_pipeline")
+        elif modo == "primer_error":
+            nivel = rng.choice(("error", "warn"))
+            indices = [i + 1 for i, r in enumerate(registros) if r[0] == nivel]
+            if not indices:
+                return None
+            orden = f"grep -n {nivel} {archivo} | head -1 | cut -d: -f1"
+            esperado = indices[0]
+            regla = t(idioma, f"grep -n antepone «número:» a cada línea que contiene «{nivel}»; head -1 toma la primera y cut -d: -f1 extrae el número.", f"grep -n prefixes each line containing \"{nivel}\" with \"number:\"; head -1 takes the first and cut -d: -f1 extracts the number.")
+            lineas = [t(idioma, f"Líneas con «{nivel}»: {', '.join(map(str, indices))}.", f"Lines containing \"{nivel}\": {', '.join(map(str, indices))}.")]
+            cierre = t(idioma, f"la primera es la {esperado}", f"the first one is {esperado}")
+        else:
+            nivel, servicio = rng.choice(("error", "warn", "info")), rng.choice(SERVICIOS_LOG)
+            orden = f"grep {nivel} {archivo} | grep -c {servicio}"
+            esperado = sum(1 for r in registros if r[0] == nivel and r[1] == servicio)
+            _exigir(esperado == sum(1 for linea in contenido.splitlines() if nivel in linea and servicio in linea), "grep | grep -c")
+            regla = t(idioma, f"El primer grep filtra las líneas con «{nivel}»; el segundo cuenta cuántas de esas contienen además «{servicio}».", f"The first grep filters lines containing \"{nivel}\"; the second counts how many of those also contain \"{servicio}\".")
+            lineas = [f"{t(idioma, 'línea', 'line')} {i + 1}: {r[0]} {r[1]}" + (" ✓" if r[0] == nivel and r[1] == servicio else "") for i, r in enumerate(registros) if r[0] == nivel]
+            if not lineas:
+                lineas = [t(idioma, f"Ninguna línea contiene «{nivel}».", f"No line contains \"{nivel}\".")]
+            cierre = str(esperado)
+    instruccion = t(idioma, f"Contenido de `{archivo}`:\n\n{_bloque(contenido, 'text')}\n\n¿Qué imprime este comando?\n\n{_bloque(orden, 'bash')}", f"Contents of `{archivo}`:\n\n{_bloque(contenido, 'text')}\n\nWhat does this command print?\n\n{_bloque(orden, 'bash')}")
+    pasos = regla + "\n\n" + _enumerar(lineas) + f"\n\n{t(idioma, 'Resultado', 'Result')}: {cierre}."
+    return Problema(instruccion, pasos, str(esperado), "shell_pipeline")
+
+
+# --- 51. IPv6 --------------------------------------------------------------------------------------
+
+
+def _grupos_ipv6(rng: random.Random) -> list[int]:
+    grupos = [rng.choice((0, 0, rng.randrange(1, 0x10000), rng.randrange(1, 0x1000), rng.randrange(1, 0x100))) for _ in range(8)]
+    grupos[0] = rng.choice((0x2001, 0x2a02, 0xfd00, 0xfe80, 0x2600))
+    if all(g != 0 for g in grupos[1:]):
+        grupos[rng.randint(2, 6)] = 0
+    return grupos
+
+
+def _comprimir_ipv6(grupos: list[int]) -> tuple[str, int, int]:
+    """Compresión RFC 5952 propia: devuelve (texto, inicio, longitud) de la racha de ceros sustituida (longitud 0 si ninguna)."""
+    mejor_inicio, mejor_longitud, i = -1, 0, 0
+    while i < 8:
+        if grupos[i] == 0:
+            j = i
+            while j < 8 and grupos[j] == 0:
+                j += 1
+            if j - i > mejor_longitud:
+                mejor_inicio, mejor_longitud = i, j - i
+            i = j
+        else:
+            i += 1
+    cortos = [format(g, "x") for g in grupos]
+    if mejor_longitud < 2:
+        return ":".join(cortos), -1, 0
+    izquierda = ":".join(cortos[:mejor_inicio])
+    derecha = ":".join(cortos[mejor_inicio + mejor_longitud:])
+    return f"{izquierda}::{derecha}", mejor_inicio, mejor_longitud
+
+
+def ipv6(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("comprimir", "expandir", "subredes", "red", "eui64"))
+    if modo in ("comprimir", "expandir"):
+        grupos = _grupos_ipv6(rng)
+        expandida = ":".join(f"{g:04x}" for g in grupos)
+        direccion = ipaddress.IPv6Address(expandida)
+        comprimida, inicio, longitud = _comprimir_ipv6(grupos)
+        _exigir(comprimida == direccion.compressed and expandida == direccion.exploded, "ipv6: compresión")
+        if longitud < 2:
+            return None
+        if modo == "comprimir":
+            instruccion = t(idioma, f"Escribe la dirección IPv6 {expandida} en su forma comprimida canónica (RFC 5952: sin ceros a la izquierda, la racha más larga de grupos a cero sustituida por `::`, minúsculas).", f"Write the IPv6 address {expandida} in its canonical compressed form (RFC 5952: no leading zeros, the longest run of zero groups replaced by `::`, lowercase).")
+            lineas = [t(idioma, f"Sin ceros a la izquierda en cada grupo: {':'.join(format(g, 'x') for g in grupos)}.", f"Leading zeros dropped in each group: {':'.join(format(g, 'x') for g in grupos)}."), t(idioma, f"La racha más larga de grupos a cero empieza en el grupo {inicio + 1} y tiene {longitud} grupos; se sustituye por `::` (solo se puede hacer una vez y no se aplica a rachas de un grupo).", f"The longest run of zero groups starts at group {inicio + 1} and spans {longitud} groups; it is replaced by `::` (allowed only once and not for single-group runs)."), f"→ {comprimida}"]
+            respuesta = comprimida
+            comprobacion = t(idioma, f"la forma comprimida tiene {comprimida.count(':') - 1 if '::' in comprimida else comprimida.count(':') + 1} grupos explícitos; `::` repone los {longitud} que faltan hasta 8.", f"the compressed form shows {comprimida.count(':') - 1 if '::' in comprimida else comprimida.count(':') + 1} explicit groups; `::` restores the {longitud} missing ones up to 8.")
+        else:
+            explicitos = [g for g in comprimida.split(":") if g]
+            instruccion = t(idioma, f"Expande la dirección IPv6 {comprimida} a su forma completa de ocho grupos de cuatro dígitos hexadecimales en minúsculas.", f"Expand the IPv6 address {comprimida} to its full form of eight groups of four lowercase hexadecimal digits.")
+            lineas = [t(idioma, f"Grupos explícitos: {len(explicitos)}; `::` representa {8 - len(explicitos)} grupos a cero.", f"Explicit groups: {len(explicitos)}; `::` stands for {8 - len(explicitos)} zero groups."), t(idioma, "Cada grupo se rellena con ceros a la izquierda hasta cuatro dígitos.", "Each group is left-padded with zeros to four digits."), f"→ {expandida}"]
+            respuesta = expandida
+            comprobacion = t(idioma, f"{len(explicitos)} + {8 - len(explicitos)} = 8 grupos; comprimir de nuevo devuelve {comprimida}.", f"{len(explicitos)} + {8 - len(explicitos)} = 8 groups; compressing again gives {comprimida}.")
+    elif modo == "subredes":
+        prefijo = rng.choice((32, 36, 40, 44, 48, 52, 56, 60))
+        esperado = 2 ** (64 - prefijo)
+        respuesta = str(esperado)
+        instruccion = t(idioma, f"¿Cuántas subredes /64 caben en un prefijo IPv6 /{prefijo}?", f"How many /64 subnets fit in an IPv6 /{prefijo} prefix?")
+        lineas = [t(idioma, f"Bits libres entre /{prefijo} y /64: 64 − {prefijo} = {64 - prefijo}.", f"Free bits between /{prefijo} and /64: 64 − {prefijo} = {64 - prefijo}."), f"2^{64 - prefijo} = {esperado}."]
+        comprobacion = t(idioma, f"cada /64 tiene a su vez 2^64 direcciones; el prefijo /{prefijo} contiene 2^{128 - prefijo} direcciones en total.", f"each /64 in turn holds 2^64 addresses; the /{prefijo} prefix contains 2^{128 - prefijo} addresses in total.")
+    elif modo == "red":
+        grupos = _grupos_ipv6(rng)
+        for i in range(4, 8):
+            if grupos[i] == 0:
+                grupos[i] = rng.randrange(1, 0x10000)
+        prefijo = rng.choice((32, 40, 48, 52, 56, 60, 64))
+        direccion = ":".join(f"{g:04x}" for g in grupos)
+        red = ipaddress.IPv6Network(f"{direccion}/{prefijo}", strict=False)
+        completos, bits_parciales = prefijo // 16, prefijo % 16
+        grupos_red = grupos[:completos] + ([grupos[completos] & (0xFFFF << (16 - bits_parciales)) & 0xFFFF] if bits_parciales else []) + [0] * (8 - completos - (1 if bits_parciales else 0))
+        propia = ipaddress.IPv6Address(":".join(f"{g:04x}" for g in grupos_red)).compressed
+        _exigir(propia == red.network_address.compressed, "ipv6: red")
+        respuesta = propia
+        instruccion = t(idioma, f"¿Cuál es la dirección de red (comprimida, minúsculas) de {direccion}/{prefijo}?", f"What is the network address (compressed, lowercase) of {direccion}/{prefijo}?")
+        lineas = [t(idioma, f"/{prefijo} cubre {completos} grupos completos de 16 bits" + (f" y {bits_parciales} bits del grupo {completos + 1}" if bits_parciales else "") + ".", f"/{prefijo} covers {completos} full 16-bit groups" + (f" and {bits_parciales} bits of group {completos + 1}" if bits_parciales else "") + ".")]
+        if bits_parciales:
+            mascara = (0xFFFF << (16 - bits_parciales)) & 0xFFFF
+            lineas.append(t(idioma, f"Grupo {completos + 1}: {grupos[completos]:04x} AND {mascara:04x} = {grupos_red[completos]:04x}.", f"Group {completos + 1}: {grupos[completos]:04x} AND {mascara:04x} = {grupos_red[completos]:04x}."))
+        lineas.append(t(idioma, f"El resto de grupos se pone a cero: {':'.join(f'{g:04x}' for g in grupos_red)} → comprimida {propia}.", f"The remaining groups are zeroed: {':'.join(f'{g:04x}' for g in grupos_red)} → compressed {propia}."))
+        comprobacion = t(idioma, f"la red tiene 2^{128 - prefijo} direcciones y la original está dentro porque comparte los primeros {prefijo} bits.", f"the network has 2^{128 - prefijo} addresses and the original is inside it because it shares the first {prefijo} bits.")
+    else:
+        mac = [rng.randrange(256) for _ in range(6)]
+        mac[0] &= 0xFE
+        eui = mac[:3] + [0xFF, 0xFE] + mac[3:]
+        eui[0] ^= 0x02
+        grupos_eui = [eui[i] << 8 | eui[i + 1] for i in range(0, 8, 2)]
+        respuesta = ":".join(f"{g:04x}" for g in grupos_eui)
+        entero = int.from_bytes(bytes(mac[:3]) + b"\xff\xfe" + bytes(mac[3:]), "big") ^ (1 << 57)
+        _exigir(entero == int.from_bytes(bytes(eui), "big"), "eui-64")
+        mac_txt = ":".join(f"{b:02x}" for b in mac)
+        instruccion = t(idioma, f"Calcula el identificador de interfaz EUI-64 modificado (64 bits, cuatro grupos hexadecimales en minúsculas) que SLAAC deriva de la dirección MAC {mac_txt}.", f"Compute the modified EUI-64 interface identifier (64 bits, four lowercase hexadecimal groups) that SLAAC derives from the MAC address {mac_txt}.")
+        lineas = [t(idioma, f"Se inserta ff:fe entre los tres primeros y los tres últimos bytes: {':'.join(f'{b:02x}' for b in mac[:3])}:ff:fe:{':'.join(f'{b:02x}' for b in mac[3:])}.", f"Insert ff:fe between the first three and the last three bytes: {':'.join(f'{b:02x}' for b in mac[:3])}:ff:fe:{':'.join(f'{b:02x}' for b in mac[3:])}."), t(idioma, f"Se invierte el bit U/L (el séptimo bit del primer byte, valor 0x02): {mac[0]:02x} XOR 02 = {eui[0]:02x}.", f"Flip the U/L bit (the seventh bit of the first byte, value 0x02): {mac[0]:02x} XOR 02 = {eui[0]:02x}."), t(idioma, f"Agrupado en 16 bits: {respuesta}.", f"Grouped into 16-bit words: {respuesta}.")]
+        comprobacion = t(idioma, f"los bytes 4 y 5 del identificador son ff y fe, y el primer byte difiere de la MAC solo en el bit 0x02 ({mac[0]:02x} → {eui[0]:02x}).", f"bytes 4 and 5 of the identifier are ff and fe, and the first byte differs from the MAC only in the 0x02 bit ({mac[0]:02x} → {eui[0]:02x}).")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "ipv6")
+
+
+# --- 52. Cachés HTTP --------------------------------------------------------------------------------
+
+
+def cache_http(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("restante", "caduca", "heuristica", "hit_ratio", "swr", "age_intermedio"))
+    if modo == "restante":
+        max_age = rng.choice((60, 120, 300, 600, 900, 3600))
+        age = rng.randint(0, max_age // 2)
+        transcurrido = rng.randint(1, max_age - age - 1)
+        esperado = max_age - age - transcurrido
+        _exigir(esperado > 0, "cache: restante")
+        instruccion = t(idioma, f"Una respuesta llega con `Cache-Control: max-age={max_age}` y `Age: {age}`. Han pasado {transcurrido} segundos desde que la caché la recibió. ¿Cuántos segundos de frescura le quedan?", f"A response arrives with `Cache-Control: max-age={max_age}` and `Age: {age}`. {transcurrido} seconds have passed since the cache received it. How many seconds of freshness remain?")
+        lineas = [t(idioma, f"Edad actual = Age + tiempo en esta caché = {age} + {transcurrido} = {age + transcurrido} s.", f"Current age = Age + time in this cache = {age} + {transcurrido} = {age + transcurrido} s."), f"{t(idioma, 'Frescura restante', 'Remaining freshness')} = max-age − {t(idioma, 'edad', 'age')} = {max_age} − {age + transcurrido} = {esperado} s."]
+        comprobacion = t(idioma, f"la respuesta pasará a estar obsoleta (stale) dentro de {esperado} s; el Age de los intermediarios cuenta aunque no haya transcurrido aquí.", f"the response becomes stale in {esperado} s; the intermediaries' Age counts even though it did not elapse here.")
+    elif modo == "caduca":
+        max_age = rng.choice((60, 120, 300, 600, 900, 1800, 3600, 7200))
+        recibida = dt.datetime(2026, 1, 1, rng.randint(0, 20), rng.randint(0, 59), rng.randint(0, 59))
+        caduca = recibida + dt.timedelta(seconds=max_age)
+        segundos = recibida.hour * 3600 + recibida.minute * 60 + recibida.second + max_age
+        _exigir(caduca.day == 1 and segundos == caduca.hour * 3600 + caduca.minute * 60 + caduca.second, "cache: caduca")
+        esperado = caduca.strftime("%H:%M:%S")
+        instruccion = t(idioma, f"Una caché recibe a las {recibida.strftime('%H:%M:%S')} una respuesta con `Cache-Control: max-age={max_age}` y sin cabecera Age. ¿A qué hora (HH:MM:SS) deja de estar fresca?", f"A cache receives at {recibida.strftime('%H:%M:%S')} a response with `Cache-Control: max-age={max_age}` and no Age header. At what time (HH:MM:SS) does it stop being fresh?")
+        lineas = [f"{max_age} s = {max_age // 3600} h {max_age % 3600 // 60} min {max_age % 60} s.", f"{recibida.strftime('%H:%M:%S')} + {max_age} s = {esperado}."]
+        comprobacion = t(idioma, f"en segundos desde medianoche: {segundos - max_age} + {max_age} = {segundos} = {esperado}.", f"in seconds since midnight: {segundos - max_age} + {max_age} = {segundos} = {esperado}.")
+    elif modo == "heuristica":
+        dias = rng.choice((5, 10, 20, 30, 50, 100, 365))
+        valor = Fraction(dias * 24, 10)
+        esperado = _num(valor)
+        instruccion = t(idioma, f"Una respuesta no trae max-age ni Expires, pero sí `Last-Modified` de hace {dias} días. Con la heurística habitual (10 % del tiempo desde la última modificación), ¿cuántas horas se considera fresca?", f"A response carries no max-age or Expires, but its `Last-Modified` is {dias} days old. With the usual heuristic (10 % of the time since the last modification), for how many hours is it considered fresh?")
+        lineas = [f"{dias} {t(idioma, 'días', 'days')} = {dias * 24} h.", f"10 % × {dias * 24} = {esperado} h."]
+        comprobacion = t(idioma, f"{esperado} h = {_num(valor / 24)} días, la décima parte de {dias}.", f"{esperado} h = {_num(valor / 24)} days, one tenth of {dias}.")
+    elif modo == "hit_ratio":
+        aciertos, fallos = rng.randint(100, 9000), rng.randint(50, 3000)
+        valor = Fraction(aciertos, aciertos + fallos)
+        esperado = redondeo_seguro(valor, 3)
+        if esperado is None:
+            return None
+        instruccion = t(idioma, f"En una hora una CDN registra {aciertos} aciertos (hits) y {fallos} fallos (misses). ¿Cuál es la tasa de aciertos? Redondea a tres decimales.", f"In one hour a CDN logs {aciertos} hits and {fallos} misses. What is the hit ratio? Round to three decimals.")
+        lineas = [f"{t(idioma, 'Peticiones', 'Requests')}: {aciertos} + {fallos} = {aciertos + fallos}.", f"{aciertos} / {aciertos + fallos} = {_num(valor)} ≈ {esperado}."]
+        comprobacion = t(idioma, f"la tasa de fallos es 1 − {esperado} = {redondear(1 - valor, 3)}; cada fallo va al origen.", f"the miss ratio is 1 − {esperado} = {redondear(1 - valor, 3)}; every miss goes to the origin.")
+    elif modo == "swr":
+        max_age, swr = rng.choice((60, 300, 600, 3600)), rng.choice((30, 60, 120, 300, 600))
+        edad = rng.randint(max_age + 1, max_age + swr - 1)
+        esperado = max_age + swr - edad
+        instruccion = t(idioma, f"Una respuesta tiene `Cache-Control: max-age={max_age}, stale-while-revalidate={swr}` y su edad actual es {edad} s. ¿Durante cuántos segundos más puede la caché seguir sirviéndola (obsoleta) mientras revalida en segundo plano?", f"A response has `Cache-Control: max-age={max_age}, stale-while-revalidate={swr}` and its current age is {edad} s. For how many more seconds may the cache keep serving it (stale) while revalidating in the background?")
+        lineas = [t(idioma, f"Fresca hasta la edad {max_age}; obsoleta pero servible hasta {max_age} + {swr} = {max_age + swr} s.", f"Fresh until age {max_age}; stale but servable until {max_age} + {swr} = {max_age + swr} s."), t(idioma, f"Ya lleva {edad} s (está obsoleta desde hace {edad - max_age} s): quedan {max_age + swr} − {edad} = {esperado} s.", f"It is already {edad} s old (stale for {edad - max_age} s): {max_age + swr} − {edad} = {esperado} s remain.")]
+        comprobacion = t(idioma, f"{edad} + {esperado} = {max_age + swr}, el final de la ventana stale-while-revalidate.", f"{edad} + {esperado} = {max_age + swr}, the end of the stale-while-revalidate window.")
+    else:
+        max_age = rng.choice((300, 600, 900, 3600, 86400))
+        en_cdn = rng.randint(10, max_age // 3)
+        en_navegador = rng.randint(10, max_age // 3)
+        esperado = max_age - en_cdn - en_navegador
+        instruccion = t(idioma, f"El origen responde con `Cache-Control: max-age={max_age}`. La CDN la guarda {en_cdn} s y la entrega al navegador con `Age: {en_cdn}`; el navegador la tiene desde hace {en_navegador} s. ¿Cuántos segundos de frescura le quedan en el navegador?", f"The origin responds with `Cache-Control: max-age={max_age}`. The CDN holds it for {en_cdn} s and delivers it to the browser with `Age: {en_cdn}`; the browser has had it for {en_navegador} s. How many seconds of freshness remain in the browser?")
+        lineas = [t(idioma, f"La edad se acumula a lo largo de la cadena: {en_cdn} + {en_navegador} = {en_cdn + en_navegador} s.", f"Age accumulates along the chain: {en_cdn} + {en_navegador} = {en_cdn + en_navegador} s."), f"{max_age} − {en_cdn + en_navegador} = {esperado} s."]
+        comprobacion = t(idioma, f"si el navegador ignorase Age creería que le quedan {max_age - en_navegador} s, {en_cdn} s de más.", f"if the browser ignored Age it would think {max_age - en_navegador} s remain, {en_cdn} s too many.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(esperado), "cache_http")
+
+
+# --- 53. Orden de bytes ------------------------------------------------------------------------------
+
+
+def endianness(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("byte", "leer", "int16", "swap"))
+    valor = rng.randrange(0x01000000, 0x100000000)
+    little, big = valor.to_bytes(4, "little"), valor.to_bytes(4, "big")
+    _exigir(struct.pack("<I", valor) == little and struct.pack(">I", valor) == big, "endianness: struct")
+    base = rng.choice((0x1000, 0x2000, 0x7ffc, 0x20000000, 0x4000))
+    if modo == "byte":
+        k = rng.randrange(4)
+        orden_le = rng.random() < 0.6
+        datos = little if orden_le else big
+        esperado = f"{datos[k]:02x}"
+        nombre = "little-endian" if orden_le else "big-endian"
+        instruccion = t(idioma, f"Un uint32 con valor {_hex32(valor)} se almacena en la dirección {_hex32(base)} en {nombre}. ¿Qué byte (dos dígitos hexadecimales) hay en la dirección {_hex32(base + k)}?", f"A uint32 with value {_hex32(valor)} is stored at address {_hex32(base)} in {nombre}. Which byte (two hexadecimal digits) is at address {_hex32(base + k)}?")
+        lineas = [t(idioma, f"Bytes del valor de más a menos significativo: {' '.join(f'{b:02x}' for b in big)}.", f"Bytes of the value from most to least significant: {' '.join(f'{b:02x}' for b in big)}."), t(idioma, f"{nombre} coloca primero el {'menos' if orden_le else 'más'} significativo: {' '.join(f'{_hex32(base + i)} = {b:02x}' for i, b in enumerate(datos))}.", f"{nombre} puts the {'least' if orden_le else 'most'} significant first: {' '.join(f'{_hex32(base + i)} = {b:02x}' for i, b in enumerate(datos))}."), f"{_hex32(base + k)} → {esperado}."]
+        comprobacion = t(idioma, f"en {'big' if orden_le else 'little'}-endian ese mismo byte estaría en {_hex32(base + 3 - k)}.", f"in {'big' if orden_le else 'little'}-endian that same byte would sit at {_hex32(base + 3 - k)}.")
+    elif modo == "leer":
+        orden_le = rng.random() < 0.6
+        datos = little if orden_le else big
+        esperado = str(valor)
+        nombre = "little-endian" if orden_le else "big-endian"
+        _exigir(struct.unpack("<I" if orden_le else ">I", datos)[0] == valor, "endianness: unpack")
+        instruccion = t(idioma, f"En memoria, a partir de {_hex32(base)}, hay estos bytes en direcciones crecientes: {' '.join(f'{b:02x}' for b in datos)}. Interpretados como un uint32 {nombre}, ¿qué valor decimal representan?", f"In memory, starting at {_hex32(base)}, these bytes appear at increasing addresses: {' '.join(f'{b:02x}' for b in datos)}. Read as a {nombre} uint32, what decimal value do they represent?")
+        lineas = [t(idioma, f"{nombre}: el byte en la dirección más baja es el {'menos' if orden_le else 'más'} significativo, así que el valor es 0x{big.hex()}.", f"{nombre}: the byte at the lowest address is the {'least' if orden_le else 'most'} significant, so the value is 0x{big.hex()}."), " + ".join(f"0x{b:02x} × 256^{3 - i}" for i, b in enumerate(big)) + f" = {valor}."]
+        comprobacion = t(idioma, f"leídos en el otro orden darían 0x{little.hex()} = {int.from_bytes(datos, 'big' if orden_le else 'little')}.", f"read in the other order they would give 0x{little.hex()} = {int.from_bytes(datos, 'big' if orden_le else 'little')}.")
+    elif modo == "int16":
+        valor16 = rng.randrange(-32768, 32768)
+        if -256 < valor16 < 256:
+            return None
+        datos = struct.pack("<h", valor16)
+        sin_signo = int.from_bytes(datos, "little")
+        _exigir(sin_signo - (65536 if sin_signo >= 32768 else 0) == valor16, "int16")
+        esperado = str(valor16)
+        instruccion = t(idioma, f"Dos bytes consecutivos en memoria (direcciones crecientes) son {datos[0]:02x} {datos[1]:02x}. ¿Qué valor representan como int16 con signo en little-endian?", f"Two consecutive bytes in memory (increasing addresses) are {datos[0]:02x} {datos[1]:02x}. What value do they represent as a little-endian signed int16?")
+        lineas = [t(idioma, f"Little-endian: el valor es 0x{datos[1]:02x}{datos[0]:02x} = {sin_signo} sin signo.", f"Little-endian: the value is 0x{datos[1]:02x}{datos[0]:02x} = {sin_signo} unsigned.")]
+        if sin_signo >= 32768:
+            lineas.append(t(idioma, f"El bit 15 está a 1, así que es negativo: {sin_signo} − 65536 = {valor16}.", f"Bit 15 is set, so it is negative: {sin_signo} − 65536 = {valor16}."))
+        else:
+            lineas.append(t(idioma, "El bit 15 está a 0: el valor con signo coincide con el sin signo.", "Bit 15 is clear: the signed value equals the unsigned one."))
+        comprobacion = t(idioma, f"`struct.unpack('<h', bytes.fromhex('{datos.hex()}'))` devuelve ({valor16},).", f"`struct.unpack('<h', bytes.fromhex('{datos.hex()}'))` returns ({valor16},).")
+    else:
+        invertido = int.from_bytes(little, "big")
+        _exigir(invertido == int.from_bytes(big[::-1], "big"), "bswap")
+        esperado = f"{invertido:08x}"
+        instruccion = t(idioma, f"¿Qué devuelve bswap32({_hex32(valor)}), es decir, el valor con sus cuatro bytes en orden inverso? Responde con ocho dígitos hexadecimales en minúsculas, sin prefijo.", f"What does bswap32({_hex32(valor)}) return, i.e. the value with its four bytes reversed? Answer with eight lowercase hexadecimal digits, no prefix.")
+        lineas = [f"{t(idioma, 'Bytes', 'Bytes')}: {' '.join(f'{b:02x}' for b in big)}.", f"{t(idioma, 'Invertidos', 'Reversed')}: {' '.join(f'{b:02x}' for b in big[::-1])} → {esperado}."]
+        comprobacion = t(idioma, "aplicar bswap32 dos veces devuelve el valor original; es la conversión entre big-endian y little-endian (htonl/ntohl en una máquina little-endian).", "applying bswap32 twice returns the original; it is the big-endian/little-endian conversion (htonl/ntohl on a little-endian machine).")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, esperado, "endianness")
+
+
+# --- 54. Registros de hardware y campos de bits ------------------------------------------------------
+
+
+def registros_hardware(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("extraer", "mascara", "poner", "escribir", "bit"))
+    registro = rng.randrange(0, 2**32)
+    bits = _binario(registro, 32)
+    inferior = rng.randint(0, 24)
+    ancho = rng.randint(1, 8)
+    superior = inferior + ancho - 1
+    mascara = ((1 << ancho) - 1) << inferior
+    _exigir(mascara == sum(1 << i for i in range(inferior, superior + 1)), "máscara")
+    nombre_reg = rng.choice(("CTRL", "STATUS", "CFG", "MODER", "CR1", "ISR"))
+    if modo == "extraer":
+        campo = (registro >> inferior) & ((1 << ancho) - 1)
+        _exigir(campo == int(bits[31 - superior : 32 - inferior], 2), "extraer campo")
+        esperado = str(campo)
+        instruccion = t(idioma, f"El registro {nombre_reg} vale {_hex32(registro)}. ¿Qué valor (decimal) tiene el campo de bits [{superior}:{inferior}]?", f"Register {nombre_reg} holds {_hex32(registro)}. What is the (decimal) value of bit field [{superior}:{inferior}]?")
+        lineas = [t(idioma, f"En binario (bit 31 a la izquierda): {_agrupar(bits)}.", f"In binary (bit 31 on the left): {_agrupar(bits)}."), t(idioma, f"Los bits {superior}..{inferior} son {bits[31 - superior : 32 - inferior]} = {campo}.", f"Bits {superior}..{inferior} are {bits[31 - superior : 32 - inferior]} = {campo}."), f"({_hex32(registro)} >> {inferior}) & 0x{(1 << ancho) - 1:x} = {campo}."]
+        comprobacion = t(idioma, f"el campo tiene {ancho} bit(s), así que su valor está en [0, {(1 << ancho) - 1}].", f"the field has {ancho} bit(s), so its value lies in [0, {(1 << ancho) - 1}].")
+    elif modo == "mascara":
+        esperado = f"{mascara:08x}"
+        instruccion = t(idioma, f"Escribe la máscara de 32 bits que selecciona los bits [{superior}:{inferior}] de un registro. Responde con ocho dígitos hexadecimales en minúsculas, sin prefijo.", f"Write the 32-bit mask that selects bits [{superior}:{inferior}] of a register. Answer with eight lowercase hexadecimal digits, no prefix.")
+        lineas = [f"{ancho} {t(idioma, 'bits a uno', 'set bits')}: (1 << {ancho}) − 1 = 0x{(1 << ancho) - 1:x}.", f"{t(idioma, 'Desplazados', 'Shifted')} {inferior} {t(idioma, 'posiciones', 'positions')}: 0x{(1 << ancho) - 1:x} << {inferior} = {_hex32(mascara)}.", t(idioma, f"En binario: {_agrupar(_binario(mascara, 32))}.", f"In binary: {_agrupar(_binario(mascara, 32))}.")]
+        comprobacion = t(idioma, f"la máscara tiene exactamente {ancho} bits a uno (popcount) y su bit menos significativo a uno es el {inferior}.", f"the mask has exactly {ancho} set bits (popcount) and its lowest set bit is bit {inferior}.")
+    elif modo == "poner":
+        a_uno = [i for i in range(32) if not registro >> i & 1]
+        a_cero = [i for i in range(32) if registro >> i & 1]
+        if not a_uno or not a_cero:
+            return None
+        k, j = rng.choice(a_uno), rng.choice(a_cero)
+        nuevo = (registro | (1 << k)) & ~(1 << j) & 0xFFFFFFFF
+        bits_nuevo = list(bits[::-1])
+        bits_nuevo[k], bits_nuevo[j] = "1", "0"
+        _exigir(int("".join(bits_nuevo[::-1]), 2) == nuevo, "poner/quitar bit")
+        esperado = f"{nuevo:08x}"
+        instruccion = t(idioma, f"Sobre {nombre_reg} = {_hex32(registro)} se ejecuta `{nombre_reg} |= (1 << {k}); {nombre_reg} &= ~(1 << {j});`. ¿Qué valor queda? Responde con ocho dígitos hexadecimales en minúsculas, sin prefijo.", f"On {nombre_reg} = {_hex32(registro)} the code `{nombre_reg} |= (1 << {k}); {nombre_reg} &= ~(1 << {j});` runs. What value remains? Answer with eight lowercase hexadecimal digits, no prefix.")
+        lineas = [t(idioma, f"Poner el bit {k} (vale 0x{1 << k:x}): {_hex32(registro)} | 0x{1 << k:x} = {_hex32(registro | (1 << k))}.", f"Set bit {k} (worth 0x{1 << k:x}): {_hex32(registro)} | 0x{1 << k:x} = {_hex32(registro | (1 << k))}."), t(idioma, f"Borrar el bit {j} (máscara ~0x{1 << j:x}): {_hex32(registro | (1 << k))} & {_hex32(~(1 << j))} = {_hex32(nuevo)}.", f"Clear bit {j} (mask ~0x{1 << j:x}): {_hex32(registro | (1 << k))} & {_hex32(~(1 << j))} = {_hex32(nuevo)}.")]
+        comprobacion = t(idioma, f"el resultado difiere del original exactamente en los bits {k} y {j}: {_hex32(registro ^ nuevo)}.", f"the result differs from the original exactly in bits {k} and {j}: {_hex32(registro ^ nuevo)}.")
+    elif modo == "escribir":
+        nuevo_campo = rng.randrange(0, 1 << ancho)
+        actual = (registro >> inferior) & ((1 << ancho) - 1)
+        if nuevo_campo == actual:
+            return None
+        nuevo = (registro & ~mascara & 0xFFFFFFFF) | (nuevo_campo << inferior)
+        bits_lista = list(bits)
+        bits_lista[31 - superior : 32 - inferior] = list(_binario(nuevo_campo, ancho))
+        _exigir(int("".join(bits_lista), 2) == nuevo, "escribir campo")
+        esperado = f"{nuevo:08x}"
+        instruccion = t(idioma, f"{nombre_reg} vale {_hex32(registro)}. Se quiere escribir el valor {nuevo_campo} en el campo [{superior}:{inferior}] sin tocar los demás bits. ¿Qué valor queda en el registro? Responde con ocho dígitos hexadecimales en minúsculas, sin prefijo.", f"{nombre_reg} holds {_hex32(registro)}. The value {nuevo_campo} must be written into field [{superior}:{inferior}] without touching the other bits. What value ends up in the register? Answer with eight lowercase hexadecimal digits, no prefix.")
+        lineas = [f"{t(idioma, 'Máscara del campo', 'Field mask')}: 0x{(1 << ancho) - 1:x} << {inferior} = {_hex32(mascara)}.", t(idioma, f"Limpiar el campo: {_hex32(registro)} & ~{_hex32(mascara)} = {_hex32(registro & ~mascara)}.", f"Clear the field: {_hex32(registro)} & ~{_hex32(mascara)} = {_hex32(registro & ~mascara)}."), t(idioma, f"Insertar el valor: {nuevo_campo} << {inferior} = {_hex32(nuevo_campo << inferior)}; OR → {_hex32(nuevo)}.", f"Insert the value: {nuevo_campo} << {inferior} = {_hex32(nuevo_campo << inferior)}; OR → {_hex32(nuevo)}.")]
+        comprobacion = t(idioma, f"extraer el campo del resultado da ({_hex32(nuevo)} >> {inferior}) & 0x{(1 << ancho) - 1:x} = {nuevo_campo}, y fuera de la máscara nada cambió ({_hex32((registro ^ nuevo) & ~mascara)}).", f"extracting the field from the result gives ({_hex32(nuevo)} >> {inferior}) & 0x{(1 << ancho) - 1:x} = {nuevo_campo}, and nothing changed outside the mask ({_hex32((registro ^ nuevo) & ~mascara)}).")
+    else:
+        k = rng.randint(0, 31)
+        valor_bit = registro >> k & 1
+        _exigir(str(valor_bit) == bits[31 - k], "bit")
+        esperado = str(valor_bit)
+        instruccion = t(idioma, f"¿Vale 0 o 1 el bit {k} del registro {nombre_reg} = {_hex32(registro)}?", f"Is bit {k} of register {nombre_reg} = {_hex32(registro)} a 0 or a 1?")
+        nibble = (registro >> (k // 4 * 4)) & 0xF
+        lineas = [t(idioma, f"El bit {k} está en el dígito hexadecimal {k // 4} desde la derecha (bits {k // 4 * 4 + 3}..{k // 4 * 4}), que vale {nibble:x} = {_binario(nibble, 4)}.", f"Bit {k} lies in hexadecimal digit {k // 4} from the right (bits {k // 4 * 4 + 3}..{k // 4 * 4}), which is {nibble:x} = {_binario(nibble, 4)}."), t(idioma, f"Dentro de ese dígito es el bit {k % 4} (desde la derecha): {valor_bit}.", f"Within that digit it is bit {k % 4} (from the right): {valor_bit}.")]
+        comprobacion = f"({_hex32(registro)} >> {k}) & 1 = {valor_bit}."
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, esperado, "registros_hardware")
+
+
+# --- 55. Aritmética en punto fijo -------------------------------------------------------------------
+
+
+def punto_fijo(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("codificar", "decodificar", "resolucion", "producto", "maximo"))
+    n = rng.choice((4, 6, 8, 10, 12))
+    m = 16 - n
+    formato = f"Q{m - 1}.{n}"
+    descripcion = t(idioma, f"formato {formato} (16 bits con signo en complemento a dos, {n} bits fraccionarios)", f"{formato} format (16-bit two's complement, {n} fractional bits)")
+    if modo == "codificar":
+        bruto = rng.randrange(-(1 << 15), 1 << 15)
+        if bruto % (1 << max(0, n - 6)) and n > 6:
+            bruto -= bruto % (1 << (n - 6))
+        if bruto == 0:
+            return None
+        valor = Fraction(bruto, 1 << n)
+        decimal = _decimal_finito(valor)
+        _exigir(decimal is not None and Fraction(decimal) == valor and Fraction(decimal) * (1 << n) == bruto, "punto fijo: codificar")
+        esperado = str(bruto)
+        instruccion = t(idioma, f"Representa {decimal} en {descripcion}. ¿Qué entero (con signo) se almacena?", f"Represent {decimal} in {descripcion}. Which (signed) integer is stored?")
+        lineas = [t(idioma, f"El entero almacenado es valor × 2^{n}.", f"The stored integer is value × 2^{n}."), f"{decimal} × {1 << n} = {bruto}."]
+        comprobacion = t(idioma, f"{bruto} / {1 << n} = {decimal}; cabe en 16 bits porque está en [−32768, 32767].", f"{bruto} / {1 << n} = {decimal}; it fits in 16 bits because it lies in [−32768, 32767].")
+    elif modo == "decodificar":
+        bruto = rng.randrange(-(1 << 15), 1 << 15)
+        if bruto == 0:
+            return None
+        valor = Fraction(bruto, 1 << n)
+        esperado = _decimal_finito(valor)
+        _exigir(esperado is not None and Fraction(esperado) == valor, "punto fijo: decodificar")
+        instruccion = t(idioma, f"Un registro en {descripcion} contiene el entero {bruto}. ¿Qué valor real representa? Da el decimal exacto.", f"A register in {descripcion} holds the integer {bruto}. Which real value does it represent? Give the exact decimal.")
+        lineas = [t(idioma, f"Valor = entero / 2^{n}.", f"Value = integer / 2^{n}."), f"{bruto} / {1 << n} = {esperado}."]
+        comprobacion = t(idioma, f"{esperado} × {1 << n} = {bruto}; la expansión es finita porque el denominador es una potencia de 2.", f"{esperado} × {1 << n} = {bruto}; the expansion is finite because the denominator is a power of 2.")
+    elif modo == "resolucion":
+        valor = Fraction(1, 1 << n)
+        esperado = _decimal_finito(valor)
+        instruccion = t(idioma, f"¿Cuál es la resolución (el menor incremento representable) del {descripcion}? Da el decimal exacto.", f"What is the resolution (smallest representable step) of the {descripcion}? Give the exact decimal.")
+        lineas = [f"{t(idioma, 'Resolución', 'Resolution')} = 2^−{n} = 1 / {1 << n} = {esperado}."]
+        comprobacion = t(idioma, f"{1 << n} pasos de {esperado} suman exactamente 1.", f"{1 << n} steps of {esperado} add up to exactly 1.")
+    elif modo == "producto":
+        a, b = rng.randrange(-(1 << 10), 1 << 10), rng.randrange(-(1 << 10), 1 << 10)
+        if a == 0 or b == 0:
+            return None
+        producto = a * b
+        bruto = producto >> n
+        _exigir(bruto == math.floor(Fraction(a, 1 << n) * Fraction(b, 1 << n) * (1 << n)), "punto fijo: producto")
+        if not -(1 << 15) <= bruto < (1 << 15):
+            return None
+        esperado = str(bruto)
+        instruccion = t(idioma, f"En {descripcion} se multiplican los enteros almacenados {a} y {b}. El producto se reescala con un desplazamiento aritmético a la derecha de {n} bits (redondeo hacia −∞). ¿Qué entero queda almacenado?", f"In {descripcion} the stored integers {a} and {b} are multiplied. The product is rescaled with an arithmetic right shift by {n} bits (rounding toward −∞). Which integer is stored?")
+        lineas = [f"{a} × {b} = {producto} ({t(idioma, 'tiene', 'has')} 2×{n} = {2 * n} {t(idioma, 'bits fraccionarios', 'fractional bits')}).", f"{producto} >> {n} = ⌊{producto} / {1 << n}⌋ = {bruto}."]
+        comprobacion = t(idioma, f"en valores reales: {_decimal_finito(Fraction(a, 1 << n))} × {_decimal_finito(Fraction(b, 1 << n))} = {_decimal_finito(Fraction(producto, 1 << (2 * n)))}, y {bruto} / {1 << n} = {_decimal_finito(Fraction(bruto, 1 << n))} es su truncamiento a {n} bits fraccionarios.", f"in real values: {_decimal_finito(Fraction(a, 1 << n))} × {_decimal_finito(Fraction(b, 1 << n))} = {_decimal_finito(Fraction(producto, 1 << (2 * n)))}, and {bruto} / {1 << n} = {_decimal_finito(Fraction(bruto, 1 << n))} is its truncation to {n} fractional bits.")
+    else:
+        valor = Fraction((1 << 15) - 1, 1 << n)
+        esperado = _decimal_finito(valor)
+        instruccion = t(idioma, f"¿Cuál es el mayor valor positivo representable en {descripcion}? Da el decimal exacto.", f"What is the largest positive value representable in {descripcion}? Give the exact decimal.")
+        lineas = [t(idioma, "El mayor entero de 16 bits con signo es 2^15 − 1 = 32767.", "The largest signed 16-bit integer is 2^15 − 1 = 32767."), f"32767 / 2^{n} = 32767 / {1 << n} = {esperado}."]
+        comprobacion = t(idioma, f"equivale a 2^{m - 1} − 2^−{n} = {1 << (m - 1)} − {_decimal_finito(Fraction(1, 1 << n))}; el valor más negativo es −{1 << (m - 1)}.", f"it equals 2^{m - 1} − 2^−{n} = {1 << (m - 1)} − {_decimal_finito(Fraction(1, 1 << n))}; the most negative value is −{1 << (m - 1)}.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, esperado, "punto_fijo")
+
+
+# --- 56. Mapas de memoria de un microcontrolador ---------------------------------------------------
+
+
+def _regiones(rng: random.Random) -> list[tuple[str, int, int]]:
+    return [
+        ("flash", 0x08000000, rng.choice((128, 256, 512, 1024)) * 1024),
+        ("sram", 0x20000000, rng.choice((32, 64, 128, 192, 256)) * 1024),
+        ("perifericos", 0x40000000, rng.choice((256, 512)) * 1024 * 1024),
+    ]
+
+
+def mapa_memoria(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("region", "fin", "offset", "elementos", "heap"))
+    regiones = _regiones(rng)
+    tabla = "\n".join(f"{nombre}: {t(idioma, 'base', 'base')} {_hex32(base)}, {t(idioma, 'tamaño', 'size')} {tamano // 1024 if tamano < 2**20 else tamano // 2**20} {'KiB' if tamano < 2**20 else 'MiB'}" for nombre, base, tamano in regiones)
+    if modo == "region":
+        nombre, base, tamano = rng.choice(regiones)
+        if rng.random() < 0.25:
+            direccion = base + tamano + rng.randrange(0, 0x1000)
+            esperado = "ninguna"
+        else:
+            direccion = base + rng.randrange(0, tamano)
+            esperado = nombre
+        for n2, b2, t2 in regiones:
+            dentro = b2 <= direccion < b2 + t2
+            _exigir(dentro == (n2 == esperado), "mapa: región")
+        instruccion = t(idioma, f"Mapa de memoria:\n\n{_bloque(tabla, 'text')}\n\n¿En qué región cae la dirección {_hex32(direccion)}? Responde con el nombre de la región o «ninguna».", f"Memory map:\n\n{_bloque(tabla, 'text')}\n\nWhich region does address {_hex32(direccion)} fall in? Answer with the region name or \"ninguna\" (none).")
+        lineas = [f"{n2}: [{_hex32(b2)}, {_hex32(b2 + t2 - 1)}]" + (" ✓" if b2 <= direccion < b2 + t2 else "") for n2, b2, t2 in regiones]
+        if esperado == "ninguna":
+            lineas.append(t(idioma, f"{_hex32(direccion)} está {direccion - (base + tamano)} bytes por encima del final de {nombre} y no llega a la siguiente región.", f"{_hex32(direccion)} lies {direccion - (base + tamano)} bytes past the end of {nombre} and does not reach the next region."))
+        else:
+            lineas.append(t(idioma, f"{_hex32(direccion)} − {_hex32(base)} = {direccion - base} bytes de desplazamiento dentro de {nombre} (< {tamano}).", f"{_hex32(direccion)} − {_hex32(base)} = {direccion - base} bytes offset inside {nombre} (< {tamano})."))
+        comprobacion = t(idioma, "las regiones no se solapan, así que a lo sumo una contiene la dirección.", "the regions do not overlap, so at most one contains the address.")
+    elif modo == "fin":
+        nombre, base, tamano = rng.choice(regiones)
+        esperado = _hex32(base + tamano - 1)
+        instruccion = t(idioma, f"Mapa de memoria:\n\n{_bloque(tabla, 'text')}\n\n¿Cuál es la última dirección válida (inclusive) de {nombre}? Responde en hexadecimal con prefijo 0x y ocho dígitos en minúsculas.", f"Memory map:\n\n{_bloque(tabla, 'text')}\n\nWhat is the last valid address (inclusive) of {nombre}? Answer in hexadecimal with the 0x prefix and eight lowercase digits.")
+        lineas = [f"{t(idioma, 'Tamaño en bytes', 'Size in bytes')}: {tamano} = {_hex32(tamano)}.", f"{_hex32(base)} + {_hex32(tamano)} − 1 = {esperado}."]
+        comprobacion = t(idioma, f"la dirección siguiente, {_hex32(base + tamano)}, ya queda fuera; el rango tiene exactamente {tamano} direcciones.", f"the next address, {_hex32(base + tamano)}, is already outside; the range has exactly {tamano} addresses.")
+    elif modo == "offset":
+        periferico, base_periferico = rng.choice((("GPIOA", 0x40020000), ("GPIOB", 0x40020400), ("USART1", 0x40011000), ("TIM2", 0x40000000), ("SPI1", 0x40013000), ("RCC", 0x40023800)))
+        registro, desplazamiento = rng.choice((("MODER", 0x00), ("ODR", 0x14), ("IDR", 0x10), ("BSRR", 0x18), ("CR1", 0x00), ("SR", 0x04), ("DR", 0x24), ("AHB1ENR", 0x30)))
+        esperado = _hex32(base_periferico + desplazamiento)
+        instruccion = t(idioma, f"El periférico {periferico} tiene su base en {_hex32(base_periferico)} y su registro {registro} está en el desplazamiento 0x{desplazamiento:02x}. ¿Cuál es la dirección absoluta de {periferico}->{registro}? Responde en hexadecimal con prefijo 0x y ocho dígitos en minúsculas.", f"Peripheral {periferico} has its base at {_hex32(base_periferico)} and its {registro} register sits at offset 0x{desplazamiento:02x}. What is the absolute address of {periferico}->{registro}? Answer in hexadecimal with the 0x prefix and eight lowercase digits.")
+        lineas = [f"{_hex32(base_periferico)} + 0x{desplazamiento:02x} = {esperado}."]
+        comprobacion = t(idioma, f"el desplazamiento 0x{desplazamiento:02x} = {desplazamiento} bytes es el registro número {desplazamiento // 4} del bloque (registros de 32 bits).", f"offset 0x{desplazamiento:02x} = {desplazamiento} bytes is register number {desplazamiento // 4} of the block (32-bit registers).")
+    elif modo == "elementos":
+        tipo, tamano_elemento = rng.choice((("uint8_t", 1), ("uint16_t", 2), ("uint32_t", 4), ("float", 4), ("uint64_t", 8)))
+        cantidad = rng.choice((16, 32, 50, 64, 100, 128, 200, 256))
+        base = 0x20000000 + rng.choice((0, 0x100, 0x400, 0x800, 0x1000))
+        esperado = _hex32(base + (cantidad - 1) * tamano_elemento)
+        instruccion = t(idioma, f"Un array `{tipo} buf[{cantidad}]` empieza en {_hex32(base)}. ¿En qué dirección está su último elemento, `buf[{cantidad - 1}]`? Responde en hexadecimal con prefijo 0x y ocho dígitos en minúsculas.", f"An array `{tipo} buf[{cantidad}]` starts at {_hex32(base)}. At which address is its last element, `buf[{cantidad - 1}]`? Answer in hexadecimal with the 0x prefix and eight lowercase digits.")
+        lineas = [f"sizeof({tipo}) = {tamano_elemento}.", f"{_hex32(base)} + {cantidad - 1} × {tamano_elemento} = {_hex32(base)} + {(cantidad - 1) * tamano_elemento} = {esperado}."]
+        comprobacion = t(idioma, f"el array ocupa {cantidad * tamano_elemento} bytes y termina (exclusive) en {_hex32(base + cantidad * tamano_elemento)}.", f"the array takes {cantidad * tamano_elemento} bytes and ends (exclusive) at {_hex32(base + cantidad * tamano_elemento)}.")
+    else:
+        sram = next(tamano for nombre, _, tamano in regiones if nombre == "sram")
+        datos, bss, pila = rng.choice((512, 1024, 2048, 3072)), rng.choice((1024, 2048, 4096, 8192)), rng.choice((1024, 2048, 4096))
+        esperado = str(sram - datos - bss - pila)
+        instruccion = t(idioma, f"La SRAM tiene {sram // 1024} KiB. El enlazador coloca .data ({datos} bytes) y .bss ({bss} bytes) al principio y reserva {pila} bytes para la pila al final. ¿Cuántos bytes quedan para el montón (heap)?", f"The SRAM has {sram // 1024} KiB. The linker places .data ({datos} bytes) and .bss ({bss} bytes) at the start and reserves {pila} bytes for the stack at the end. How many bytes are left for the heap?")
+        lineas = [f"{sram // 1024} KiB = {sram} bytes.", f"{sram} − {datos} − {bss} − {pila} = {esperado}."]
+        comprobacion = t(idioma, f"{datos} + {bss} + {pila} + {esperado} = {sram}; el heap ocupa el {redondear(Fraction(int(esperado) * 100, sram), 1)} % de la SRAM.", f"{datos} + {bss} + {pila} + {esperado} = {sram}; the heap takes {redondear(Fraction(int(esperado) * 100, sram), 1)} % of the SRAM.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, esperado, "mapa_memoria")
+
+
+# --- 57. Lógica digital secuencial y temporización ---------------------------------------------------
+
+
+def logica_digital(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("contador", "division", "desplazamiento", "fsm", "camino_critico", "fmax"))
+    if modo == "contador":
+        bits_n = rng.choice((3, 4, 5, 8))
+        inicial, pulsos = rng.randrange(0, 1 << bits_n), rng.randint(3, 40)
+        ascendente = rng.random() < 0.7
+        esperado = (inicial + pulsos if ascendente else inicial - pulsos) % (1 << bits_n)
+        estado = inicial
+        for _ in range(pulsos):
+            estado = (estado + (1 if ascendente else -1)) % (1 << bits_n)
+        _exigir(estado == esperado, "contador")
+        sin_modulo = inicial + pulsos if ascendente else inicial - pulsos
+        desborda = not 0 <= sin_modulo < (1 << bits_n)
+        instruccion = t(idioma, f"Un contador binario {'ascendente' if ascendente else 'descendente'} de {bits_n} bits parte de {inicial} ({_binario(inicial, bits_n)}) y recibe {pulsos} pulsos de reloj. ¿Qué valor decimal muestra al final?", f"A {bits_n}-bit binary {'up' if ascendente else 'down'} counter starts at {inicial} ({_binario(inicial, bits_n)}) and receives {pulsos} clock pulses. What decimal value does it show at the end?")
+        lineas = [t(idioma, f"Un contador de {bits_n} bits cuenta módulo 2^{bits_n} = {1 << bits_n}.", f"A {bits_n}-bit counter counts modulo 2^{bits_n} = {1 << bits_n}."), f"({inicial} {'+' if ascendente else '−'} {pulsos}) mod {1 << bits_n} = {sin_modulo} mod {1 << bits_n} = {esperado}."]
+        comprobacion = t(idioma, f"en binario {_binario(esperado, bits_n)}; {'desborda' if desborda else 'no desborda'} porque {sin_modulo} está {'fuera' if desborda else 'dentro'} de [0, {(1 << bits_n) - 1}].", f"in binary {_binario(esperado, bits_n)}; it {'wraps' if desborda else 'does not wrap'} because {sin_modulo} is {'outside' if desborda else 'inside'} [0, {(1 << bits_n) - 1}].")
+        respuesta = str(esperado)
+    elif modo == "division":
+        etapas = rng.randint(2, 12)
+        entrada_hz = rng.choice((32768, 1_000_000, 4_000_000, 8_000_000, 16_000_000, 1_048_576))
+        valor = Fraction(entrada_hz, 1 << etapas)
+        respuesta = exacto(valor)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"Un contador asíncrono (ripple) de {etapas} etapas, cada una un flip-flop T que divide por 2, recibe un reloj de {entrada_hz} Hz. ¿Qué frecuencia en Hz tiene la salida de la última etapa?", f"A {etapas}-stage ripple counter, each stage a T flip-flop dividing by 2, receives a {entrada_hz} Hz clock. What frequency in Hz does the last stage output?")
+        lineas = [t(idioma, f"{etapas} etapas dividen por 2^{etapas} = {1 << etapas}.", f"{etapas} stages divide by 2^{etapas} = {1 << etapas}."), f"{entrada_hz} / {1 << etapas} = {respuesta} Hz."]
+        comprobacion = t(idioma, f"el periodo de salida es {_num(Fraction(1 << etapas, entrada_hz) * 1000)} ms, {1 << etapas} veces el del reloj.", f"the output period is {_num(Fraction(1 << etapas, entrada_hz) * 1000)} ms, {1 << etapas} times the clock's.")
+    elif modo == "desplazamiento":
+        bits_entrada = [rng.randrange(2) for _ in range(rng.randint(5, 10))]
+        registro = 0
+        for bit in bits_entrada:
+            registro = ((registro << 1) | bit) & 0xFF
+        cadena = "".join(map(str, bits_entrada))
+        _exigir(registro == int(cadena[-8:], 2), "registro de desplazamiento")
+        respuesta = str(registro)
+        instruccion = t(idioma, f"Un registro de desplazamiento de 8 bits (SIPO) empieza en 0. En cada flanco de reloj el contenido se desplaza una posición a la izquierda y el bit de entrada serie entra por el bit 0. Entran, en orden, los bits {' '.join(cadena)}. ¿Qué valor decimal contiene al final?", f"An 8-bit shift register (SIPO) starts at 0. On each clock edge the contents shift one position left and the serial input bit enters at bit 0. The bits {' '.join(cadena)} enter in that order. What decimal value does it hold at the end?")
+        lineas = [t(idioma, f"Tras {len(bits_entrada)} flancos el registro contiene los últimos 8 bits recibidos, el primero de ellos en la posición más alta: {_binario(registro, 8)}.", f"After {len(bits_entrada)} edges the register holds the last 8 bits received, the first of them in the highest position: {_binario(registro, 8)}.")]
+        if len(bits_entrada) > 8:
+            lineas.insert(0, t(idioma, f"Se desplazaron fuera los {len(bits_entrada) - 8} primeros bits ({cadena[: len(bits_entrada) - 8]}).", f"The first {len(bits_entrada) - 8} bits ({cadena[: len(bits_entrada) - 8]}) were shifted out."))
+        lineas.append(f"{_binario(registro, 8)} = {_suma_potencias(registro)}.")
+        comprobacion = t(idioma, f"el bit 0 es el último que entró ({bits_entrada[-1]}) y coincide con la paridad de {registro}.", f"bit 0 is the last bit that entered ({bits_entrada[-1]}) and matches the parity of {registro}.")
+    elif modo == "fsm":
+        estados = ("s0", "s1", "s2")
+        transiciones = {(s, e): rng.choice(estados) for s in estados for e in (0, 1)}
+        entrada = [rng.randrange(2) for _ in range(rng.randint(5, 9))]
+        actual, lineas, visitados = "s0", [], {"s0"}
+        for bit in entrada:
+            siguiente = transiciones[(actual, bit)]
+            lineas.append(f"{actual} --{bit}--> {siguiente}")
+            actual = siguiente
+            visitados.add(actual)
+        if len(visitados) < 2:
+            return None
+        secuencia = "s0"
+        for bit in entrada:
+            secuencia = transiciones[(secuencia, bit)]
+        _exigir(secuencia == actual, "fsm")
+        tabla = "\n".join(f"{s}: 0 → {transiciones[(s, 0)]}, 1 → {transiciones[(s, 1)]}" for s in estados)
+        respuesta = actual
+        instruccion = t(idioma, f"Una máquina de estados finita empieza en s0 y tiene esta tabla de transiciones (estado: entrada → siguiente):\n\n{_bloque(tabla, 'text')}\n\n¿En qué estado termina tras leer la entrada {''.join(map(str, entrada))}?", f"A finite state machine starts at s0 and has this transition table (state: input → next):\n\n{_bloque(tabla, 'text')}\n\nWhich state does it end in after reading the input {''.join(map(str, entrada))}?")
+        comprobacion = t(idioma, f"{len(entrada)} símbolos, {len(entrada)} transiciones; el estado final es {actual}.", f"{len(entrada)} symbols, {len(entrada)} transitions; the final state is {actual}.")
+    elif modo == "camino_critico":
+        entradas = ["a", "b", "c", "d"]
+        puertas: list[tuple[str, str, str, str, int]] = []
+        disponibles = entradas[:]
+        for i in range(rng.randint(3, 5)):
+            x, y = rng.sample(disponibles, 2)
+            nombre = f"g{i + 1}"
+            puertas.append((nombre, rng.choice(("AND", "OR", "XOR", "NAND")), x, y, rng.randint(1, 4)))
+            disponibles.append(nombre)
+        llegada = {e: 0 for e in entradas}
+        for nombre, _, x, y, retardo in puertas:
+            llegada[nombre] = max(llegada[x], llegada[y]) + retardo
+
+        def _mas_largo(senal: str) -> int:
+            if senal in entradas:
+                return 0
+            _, _, x, y, retardo = next(p for p in puertas if p[0] == senal)
+            return retardo + max(_mas_largo(x), _mas_largo(y))
+
+        salida = puertas[-1][0]
+        esperado = llegada[salida]
+        _exigir(_mas_largo(salida) == esperado, "camino crítico")
+        netlist = "\n".join(f"{nombre} = {op}({x}, {y})  # {retardo} ns" for nombre, op, x, y, retardo in puertas)
+        respuesta = str(esperado)
+        instruccion = t(idioma, f"Las entradas a, b, c, d están disponibles en t = 0. Cada puerta tiene el retardo indicado:\n\n{_bloque(netlist, 'text')}\n\n¿En qué instante (ns) es estable la salida {salida}?", f"Inputs a, b, c, d are available at t = 0. Each gate has the delay shown:\n\n{_bloque(netlist, 'text')}\n\nAt what time (ns) is output {salida} stable?")
+        lineas = [f"{nombre}: max({x} = {llegada[x]}, {y} = {llegada[y]}) + {retardo} = {llegada[nombre]} ns" for nombre, _, x, y, retardo in puertas]
+        comprobacion = t(idioma, "cada puerta espera a su entrada más tardía; el camino crítico es el que acumula esos máximos hasta la salida.", "each gate waits for its latest input; the critical path is the one that accumulates those maxima up to the output.")
+    else:
+        t_cq, t_logica, t_setup = rng.choice((Fraction(1, 2), 1, Fraction(3, 2), 2)), rng.choice((2, 3, 4, 5, 6, 8)), rng.choice((Fraction(1, 2), 1, Fraction(3, 2)))
+        periodo = t_cq + t_logica + t_setup
+        valor = Fraction(1000) / periodo
+        respuesta = redondeo_seguro(valor, 1)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"Entre dos registros hay lógica combinacional con retardo {_num(t_logica)} ns; los flip-flops tienen t_cq = {_num(t_cq)} ns y t_setup = {_num(t_setup)} ns (sin desfase de reloj). ¿Cuál es la frecuencia máxima de reloj en MHz? Redondea a un decimal.", f"Between two registers there is combinational logic with a {_num(t_logica)} ns delay; the flip-flops have t_cq = {_num(t_cq)} ns and t_setup = {_num(t_setup)} ns (no clock skew). What is the maximum clock frequency in MHz? Round to one decimal.")
+        lineas = [f"T_min = t_cq + t_logica + t_setup = {_num(t_cq)} + {_num(t_logica)} + {_num(t_setup)} = {_num(periodo)} ns.", f"f_max = 1 / {_num(periodo)} ns = {_num(valor)} MHz ≈ {respuesta}."]
+        comprobacion = t(idioma, f"a {respuesta} MHz el periodo es ≈ {redondear(Fraction(1000) / Fraction(respuesta), 3)} ns, justo lo que tarda el camino registro a registro.", f"at {respuesta} MHz the period is ≈ {redondear(Fraction(1000) / Fraction(respuesta), 3)} ns, exactly what the register-to-register path takes.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "logica_digital")
+
+
+# --- 58. Baterías y consumo -------------------------------------------------------------------------
+
+
+def baterias(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("autonomia", "energia", "ciclo_trabajo", "carga", "pack"))
+    if modo == "autonomia":
+        capacidad, corriente = rng.choice((500, 1000, 1200, 2000, 2500, 3000, 4000, 5000)), rng.choice((20, 25, 40, 50, 80, 100, 150, 200, 250))
+        valor = Fraction(capacidad, corriente)
+        respuesta = redondeo_seguro(valor, 1)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"Una batería de {capacidad} mAh alimenta un dispositivo que consume {corriente} mA constantes. Suponiendo que se aprovecha toda la capacidad, ¿cuántas horas dura? Redondea a un decimal.", f"A {capacidad} mAh battery powers a device drawing a constant {corriente} mA. Assuming the full capacity is usable, how many hours does it last? Round to one decimal.")
+        lineas = [t(idioma, "Horas = capacidad (mAh) / corriente (mA).", "Hours = capacity (mAh) / current (mA)."), f"{capacidad} / {corriente} = {_num(valor)} h ≈ {respuesta}."]
+        comprobacion = t(idioma, f"{respuesta} h × {corriente} mA ≈ {redondear(Fraction(respuesta) * corriente, 0)} mAh.", f"{respuesta} h × {corriente} mA ≈ {redondear(Fraction(respuesta) * corriente, 0)} mAh.")
+    elif modo == "energia":
+        capacidad, tension_txt = rng.choice((1000, 2000, 2500, 3000, 3500, 4000, 5000, 10000)), rng.choice(("3.7", "3.6", "3.2", "5", "12", "7.4"))
+        valor = Fraction(capacidad) * Fraction(tension_txt) / 1000
+        respuesta = _num(valor)
+        instruccion = t(idioma, f"¿Cuántos vatios-hora (Wh) almacena una batería de {capacidad} mAh a {tension_txt} V nominales?", f"How many watt-hours (Wh) does a {capacidad} mAh battery at a nominal {tension_txt} V store?")
+        lineas = ["Wh = Ah × V.", f"{capacidad} mAh = {_num(Fraction(capacidad, 1000))} Ah; {_num(Fraction(capacidad, 1000))} × {tension_txt} = {respuesta} Wh."]
+        comprobacion = t(idioma, f"{respuesta} Wh = {_num(valor * 3600)} J; a 1 W duraría {respuesta} h.", f"{respuesta} Wh = {_num(valor * 3600)} J; at 1 W it would last {respuesta} h.")
+    elif modo == "ciclo_trabajo":
+        activo_ma, activo_ms, periodo_s, reposo_ua = rng.choice((20, 30, 50, 80, 100, 120)), rng.choice((50, 100, 200, 250, 500)), rng.choice((1, 2, 5, 10, 30, 60)), rng.choice((5, 10, 20, 50, 100))
+        periodo_ms = periodo_s * 1000
+        if activo_ms >= periodo_ms:
+            return None
+        media = (Fraction(activo_ma) * activo_ms + Fraction(reposo_ua, 1000) * (periodo_ms - activo_ms)) / periodo_ms
+        respuesta = redondeo_seguro(media, 3)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"Un sensor se despierta cada {periodo_s} s, consume {activo_ma} mA durante {activo_ms} ms y el resto del tiempo duerme a {reposo_ua} µA. ¿Cuál es su consumo medio en mA? Redondea a tres decimales.", f"A sensor wakes every {periodo_s} s, draws {activo_ma} mA for {activo_ms} ms and sleeps at {reposo_ua} µA the rest of the time. What is its average current in mA? Round to three decimals.")
+        lineas = [f"{t(idioma, 'Periodo', 'Period')}: {periodo_s} s = {periodo_ms} ms; {t(idioma, 'reposo', 'sleep')}: {periodo_ms} − {activo_ms} = {periodo_ms - activo_ms} ms.", f"{t(idioma, 'Carga activa', 'Active charge')}: {activo_ma} mA × {activo_ms} ms = {activo_ma * activo_ms} mA·ms.", f"{t(idioma, 'Carga en reposo', 'Sleep charge')}: {_num(Fraction(reposo_ua, 1000))} mA × {periodo_ms - activo_ms} ms = {_num(Fraction(reposo_ua, 1000) * (periodo_ms - activo_ms))} mA·ms.", f"({activo_ma * activo_ms} + {_num(Fraction(reposo_ua, 1000) * (periodo_ms - activo_ms))}) / {periodo_ms} = {_num(media)} mA ≈ {respuesta}."]
+        comprobacion = t(idioma, f"con una pila de 2000 mAh duraría ≈ {redondear(Fraction(2000) / Fraction(respuesta) / 24, 0)} días.", f"a 2000 mAh cell would last ≈ {redondear(Fraction(2000) / Fraction(respuesta) / 24, 0)} days.")
+    elif modo == "carga":
+        capacidad = rng.choice((1000, 2000, 2500, 3000, 4000, 5000))
+        tasa_c = rng.choice(("0.2", "0.5", "1", "2"))
+        corriente = Fraction(capacidad) * Fraction(tasa_c)
+        horas = Fraction(1) / Fraction(tasa_c)
+        respuesta = _num(horas)
+        instruccion = t(idioma, f"Una batería de {capacidad} mAh se carga a {tasa_c}C. ¿Qué corriente de carga en mA implica y cuántas horas tarda la carga ideal (sin pérdidas)? Responde solo con las horas.", f"A {capacidad} mAh battery is charged at {tasa_c}C. What charge current in mA does that imply and how many hours does an ideal (lossless) charge take? Answer with the hours only.")
+        lineas = [t(idioma, f"xC significa una corriente de x veces la capacidad numérica: {tasa_c} × {capacidad} = {_num(corriente)} mA.", f"xC means a current of x times the numeric capacity: {tasa_c} × {capacidad} = {_num(corriente)} mA."), f"{t(idioma, 'Horas', 'Hours')} = {capacidad} / {_num(corriente)} = {respuesta} h."]
+        comprobacion = t(idioma, f"equivale a 1 / {tasa_c} = {respuesta} h, independientemente de la capacidad.", f"it equals 1 / {tasa_c} = {respuesta} h, regardless of capacity.")
+    else:
+        serie, paralelo = rng.randint(1, 6), rng.randint(1, 4)
+        if serie == paralelo == 1:
+            return None
+        tension_txt, capacidad = rng.choice(("3.7", "3.6", "3.2")), rng.choice((2000, 2500, 3000, 3400, 3500, 5000))
+        tension_pack = Fraction(tension_txt) * serie
+        capacidad_pack = capacidad * paralelo
+        energia = tension_pack * capacidad_pack / 1000
+        objetivo = rng.choice(("tension", "capacidad", "energia"))
+        valores = {"tension": _num(tension_pack), "capacidad": str(capacidad_pack), "energia": _num(energia)}
+        pregunta = {"tension": t(idioma, "¿Qué tensión nominal (V) tiene el pack?", "What nominal voltage (V) does the pack have?"), "capacidad": t(idioma, "¿Qué capacidad (mAh) tiene el pack?", "What capacity (mAh) does the pack have?"), "energia": t(idioma, "¿Cuánta energía (Wh) almacena el pack?", "How much energy (Wh) does the pack store?")}[objetivo]
+        respuesta = valores[objetivo]
+        instruccion = t(idioma, f"Un pack {serie}S{paralelo}P usa celdas de {tension_txt} V y {capacidad} mAh. {pregunta}", f"A {serie}S{paralelo}P pack uses {tension_txt} V, {capacidad} mAh cells. {pregunta}")
+        lineas = [t(idioma, f"{serie} en serie suman tensión: {serie} × {tension_txt} = {_num(tension_pack)} V.", f"{serie} in series add voltage: {serie} × {tension_txt} = {_num(tension_pack)} V."), t(idioma, f"{paralelo} en paralelo suman capacidad: {paralelo} × {capacidad} = {capacidad_pack} mAh.", f"{paralelo} in parallel add capacity: {paralelo} × {capacidad} = {capacidad_pack} mAh."), f"{t(idioma, 'Energía', 'Energy')}: {_num(tension_pack)} × {_num(Fraction(capacidad_pack, 1000))} = {_num(energia)} Wh."]
+        comprobacion = t(idioma, f"la energía también es {serie * paralelo} celdas × {_num(Fraction(tension_txt) * capacidad / 1000)} Wh = {_num(energia)} Wh.", f"the energy is also {serie * paralelo} cells × {_num(Fraction(tension_txt) * capacidad / 1000)} Wh = {_num(energia)} Wh.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "baterias")
+
+
+# --- 59. Audio, vídeo e imagen ----------------------------------------------------------------------
+
+RESOLUCIONES = ((640, 480), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160), (1024, 768), (1600, 900))
+
+
+def multimedia(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("pcm_bytes", "bitrate", "video_bits", "archivo", "fotogramas", "imagen", "aspecto"))
+    if modo == "pcm_bytes":
+        tasa, bits, canales, segundos = rng.choice((8000, 16000, 22050, 44100, 48000)), rng.choice((8, 16, 24)), rng.choice((1, 2)), rng.choice((10, 30, 60, 180, 300))
+        esperado = tasa * bits * canales * segundos // 8
+        _exigir(tasa * bits * canales * segundos % 8 == 0, "pcm")
+        instruccion = t(idioma, f"¿Cuántos bytes ocupa un audio PCM sin comprimir de {segundos} s a {tasa} Hz, {bits} bits por muestra y {canales} canal(es)?", f"How many bytes does {segundos} s of uncompressed PCM audio at {tasa} Hz, {bits} bits per sample and {canales} channel(s) take?")
+        lineas = [f"{t(idioma, 'Bits por segundo', 'Bits per second')}: {tasa} × {bits} × {canales} = {tasa * bits * canales}.", f"× {segundos} s = {tasa * bits * canales * segundos} bits; / 8 = {esperado} bytes."]
+        comprobacion = t(idioma, f"≈ {redondear(Fraction(esperado, 10**6), 2)} MB; un WAV añade solo una cabecera de 44 bytes.", f"≈ {redondear(Fraction(esperado, 10**6), 2)} MB; a WAV adds only a 44-byte header.")
+        respuesta = str(esperado)
+    elif modo == "bitrate":
+        tasa, bits, canales = rng.choice((8000, 16000, 22050, 44100, 48000, 96000)), rng.choice((8, 16, 24)), rng.choice((1, 2))
+        valor = Fraction(tasa * bits * canales, 1000)
+        respuesta = _num(valor)
+        instruccion = t(idioma, f"¿Cuál es la tasa de bits (kbit/s, 1 kbit = 1000 bits) de audio PCM a {tasa} Hz, {bits} bits y {canales} canal(es)?", f"What is the bit rate (kbit/s, 1 kbit = 1000 bits) of PCM audio at {tasa} Hz, {bits} bits and {canales} channel(s)?")
+        lineas = [f"{tasa} × {bits} × {canales} = {tasa * bits * canales} bit/s.", f"/ 1000 = {respuesta} kbit/s."]
+        comprobacion = t(idioma, f"un MP3 a 128 kbit/s comprime esto ≈ {redondear(valor / 128, 1)} veces.", f"a 128 kbit/s MP3 compresses this ≈ {redondear(valor / 128, 1)} times.")
+    elif modo == "video_bits":
+        (ancho, alto), bpp, fps = rng.choice(RESOLUCIONES), rng.choice((24, 12, 30)), rng.choice((24, 25, 30, 60))
+        bits_s = ancho * alto * bpp * fps
+        valor = Fraction(bits_s, 10**6)
+        respuesta = _num(valor)
+        instruccion = t(idioma, f"Vídeo sin comprimir de {ancho}×{alto} a {fps} fps con {bpp} bits por píxel. ¿Cuántos Mbit/s (1 Mbit = 10^6 bits) requiere?", f"Uncompressed {ancho}×{alto} video at {fps} fps with {bpp} bits per pixel. How many Mbit/s (1 Mbit = 10^6 bits) does it need?")
+        lineas = [f"{t(idioma, 'Píxeles por fotograma', 'Pixels per frame')}: {ancho} × {alto} = {ancho * alto}.", f"{t(idioma, 'Bits por fotograma', 'Bits per frame')}: {ancho * alto} × {bpp} = {ancho * alto * bpp}.", f"× {fps} fps = {bits_s} bit/s = {respuesta} Mbit/s."]
+        comprobacion = t(idioma, f"son ≈ {redondear(Fraction(bits_s, 8 * 10**6), 1)} MB por segundo; un códec como H.264 lo reduce a unos pocos Mbit/s.", f"that is ≈ {redondear(Fraction(bits_s, 8 * 10**6), 1)} MB per second; a codec such as H.264 brings it down to a few Mbit/s.")
+    elif modo == "archivo":
+        kbps, segundos = rng.choice((64, 96, 128, 192, 256, 320, 1500, 2500, 5000, 8000)), rng.choice((30, 60, 90, 180, 240, 600, 3600))
+        valor = Fraction(kbps * 1000 * segundos, 8 * 10**6)
+        respuesta = _num(valor)
+        instruccion = t(idioma, f"Un flujo a {kbps} kbit/s dura {segundos} s. ¿Cuántos MB (10^6 bytes) ocupa el archivo?", f"A {kbps} kbit/s stream lasts {segundos} s. How many MB (10^6 bytes) does the file take?")
+        lineas = [f"{kbps} × 1000 × {segundos} = {kbps * 1000 * segundos} bits.", f"/ 8 = {kbps * 1000 * segundos // 8 if kbps * 1000 * segundos % 8 == 0 else _num(Fraction(kbps * 1000 * segundos, 8))} bytes = {respuesta} MB."]
+        comprobacion = t(idioma, f"regla rápida: kbit/s × s / 8000 = MB → {kbps} × {segundos} / 8000 = {respuesta}.", f"rule of thumb: kbit/s × s / 8000 = MB → {kbps} × {segundos} / 8000 = {respuesta}.")
+    elif modo == "fotogramas":
+        fps, minutos, segundos = rng.choice((24, 25, 30, 50, 60)), rng.randint(0, 5), rng.randint(0, 59)
+        total_s = minutos * 60 + segundos
+        if total_s == 0:
+            return None
+        esperado = fps * total_s
+        respuesta = str(esperado)
+        instruccion = t(idioma, f"¿Cuántos fotogramas tiene un clip de {minutos}:{segundos:02d} (min:s) a {fps} fps?", f"How many frames does a {minutos}:{segundos:02d} (min:s) clip at {fps} fps have?")
+        lineas = [f"{minutos}:{segundos:02d} = {minutos} × 60 + {segundos} = {total_s} s.", f"{total_s} × {fps} = {esperado} {t(idioma, 'fotogramas', 'frames')}."]
+        comprobacion = t(idioma, f"el fotograma número {esperado} (contando desde 1) es el último; a {fps} fps cada uno dura {_num(Fraction(1000, fps))} ms.", f"frame number {esperado} (counting from 1) is the last one; at {fps} fps each lasts {_num(Fraction(1000, fps))} ms.")
+    elif modo == "imagen":
+        (ancho, alto), bytes_pixel = rng.choice(RESOLUCIONES), rng.choice((3, 4, 1))
+        bruto = ancho * alto * bytes_pixel
+        factor = rng.choice((5, 8, 10, 12, 20, 25))
+        comprimido = Fraction(bruto, factor)
+        pedir_bruto = rng.random() < 0.5
+        if not pedir_bruto and exacto(comprimido) is None:
+            return None
+        respuesta = str(bruto) if pedir_bruto else exacto(comprimido)
+        instruccion = t(idioma, f"Una imagen de {ancho}×{alto} con {bytes_pixel} byte(s) por píxel se comprime con una relación {factor}:1. ¿Cuántos bytes ocupa {'sin comprimir' if pedir_bruto else 'comprimida'}?", f"A {ancho}×{alto} image with {bytes_pixel} byte(s) per pixel is compressed at a {factor}:1 ratio. How many bytes does it take {'uncompressed' if pedir_bruto else 'compressed'}?")
+        lineas = [f"{t(idioma, 'Sin comprimir', 'Uncompressed')}: {ancho} × {alto} × {bytes_pixel} = {bruto} bytes.", f"{t(idioma, 'Comprimida', 'Compressed')}: {bruto} / {factor} = {_num(comprimido)} bytes."]
+        comprobacion = t(idioma, f"{bruto} bytes ≈ {redondear(Fraction(bruto, 2**20), 2)} MiB; el ahorro es del {redondear(Fraction(100 * (factor - 1), factor), 1)} %.", f"{bruto} bytes ≈ {redondear(Fraction(bruto, 2**20), 2)} MiB; the saving is {redondear(Fraction(100 * (factor - 1), factor), 1)} %.")
+    else:
+        ancho, alto = rng.choice(RESOLUCIONES + ((800, 600), (1366, 768), (2048, 1536), (1920, 1200), (3440, 1440)))
+        g = math.gcd(ancho, alto)
+        respuesta = f"{ancho // g}:{alto // g}"
+        _exigir(Fraction(ancho, alto) == Fraction(ancho // g, alto // g), "aspecto")
+        instruccion = t(idioma, f"¿Cuál es la relación de aspecto de {ancho}×{alto}, reducida a enteros coprimos (formato a:b)?", f"What is the aspect ratio of {ancho}×{alto}, reduced to coprime integers (a:b format)?")
+        lineas = [f"mcd({ancho}, {alto}) = {g}.", f"{ancho}/{g} : {alto}/{g} = {respuesta}."]
+        comprobacion = t(idioma, f"{ancho // g} × {g} = {ancho} y {alto // g} × {g} = {alto}; el cociente ancho/alto es {redondear(Fraction(ancho, alto), 3)}.", f"{ancho // g} × {g} = {ancho} and {alto // g} × {g} = {alto}; the width/height quotient is {redondear(Fraction(ancho, alto), 3)}.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "multimedia")
+
+
+# --- 60. Almacenamiento y E/S -------------------------------------------------------------------------
+
+RAID_UTIL = {0: lambda n: n, 1: lambda n: 1, 5: lambda n: n - 1, 6: lambda n: n - 2, 10: lambda n: n // 2}
+RAID_MIN = {0: 2, 1: 2, 5: 3, 6: 4, 10: 4}
+
+
+def almacenamiento_io(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("raid", "bloques", "iops", "tbw", "tiempo_io", "rotacional"))
+    if modo == "raid":
+        nivel = rng.choice((0, 1, 5, 6, 10))
+        discos = rng.randint(RAID_MIN[nivel], 8) if nivel != 1 else 2
+        if nivel == 10 and discos % 2:
+            discos += 1
+        tamano = rng.choice((1, 2, 4, 8, 12, 16, 20))
+        utiles = RAID_UTIL[nivel](discos)
+        esperado = utiles * tamano
+        explicacion = {
+            0: t(idioma, "RAID 0 reparte sin redundancia: se usan todos los discos.", "RAID 0 stripes with no redundancy: every disk is usable."),
+            1: t(idioma, "RAID 1 duplica: la capacidad útil es la de un solo disco.", "RAID 1 mirrors: usable capacity is that of a single disk."),
+            5: t(idioma, "RAID 5 dedica el equivalente a un disco a paridad: n − 1 útiles.", "RAID 5 spends the equivalent of one disk on parity: n − 1 usable."),
+            6: t(idioma, "RAID 6 usa doble paridad: n − 2 útiles.", "RAID 6 uses double parity: n − 2 usable."),
+            10: t(idioma, "RAID 10 refleja pares y los reparte: la mitad de los discos es útil.", "RAID 10 mirrors pairs and stripes them: half the disks are usable."),
+        }[nivel]
+        instruccion = t(idioma, f"¿Cuántos TB útiles ofrece un RAID {nivel} de {discos} discos de {tamano} TB?", f"How many usable TB does a RAID {nivel} of {discos} disks of {tamano} TB each provide?")
+        lineas = [explicacion, f"{utiles} × {tamano} = {esperado} TB."]
+        comprobacion = t(idioma, f"la capacidad bruta es {discos * tamano} TB; la eficiencia es {utiles}/{discos} = {redondear(Fraction(100 * utiles, discos), 1)} %.", f"raw capacity is {discos * tamano} TB; efficiency is {utiles}/{discos} = {redondear(Fraction(100 * utiles, discos), 1)} %.")
+        respuesta = str(esperado)
+    elif modo == "bloques":
+        bloque = rng.choice((512, 4096, 8192))
+        tamano = rng.randint(1, 200000)
+        bloques = -(-tamano // bloque)
+        desperdicio = bloques * bloque - tamano
+        _exigir(bloques == math.ceil(tamano / bloque) and 0 <= desperdicio < bloque, "bloques")
+        pedir_bloques = rng.random() < 0.5
+        respuesta = str(bloques if pedir_bloques else desperdicio)
+        instruccion = t(idioma, f"Un sistema de archivos usa bloques de {bloque} bytes. Un archivo de {tamano} bytes, ¿{'cuántos bloques ocupa' if pedir_bloques else 'cuántos bytes desperdicia en su último bloque (fragmentación interna)'}?", f"A file system uses {bloque}-byte blocks. For a {tamano}-byte file, {'how many blocks does it occupy' if pedir_bloques else 'how many bytes are wasted in its last block (internal fragmentation)'}?")
+        lineas = [f"{tamano} / {bloque} = {tamano // bloque} {t(idioma, 'resto', 'remainder')} {tamano % bloque} → ⌈{_num(Fraction(tamano, bloque))}⌉ = {bloques} {t(idioma, 'bloques', 'blocks')}.", f"{t(idioma, 'Desperdicio', 'Waste')}: {bloques} × {bloque} − {tamano} = {desperdicio} bytes."]
+        comprobacion = t(idioma, f"{bloques - 1} bloques ({(bloques - 1) * bloque} bytes) no bastan y {bloques} ({bloques * bloque}) sobran {desperdicio}.", f"{bloques - 1} blocks ({(bloques - 1) * bloque} bytes) are not enough and {bloques} ({bloques * bloque}) leave {desperdicio} spare.")
+    elif modo == "iops":
+        rpm, busqueda_txt = rng.choice((5400, 7200, 10000, 15000)), rng.choice(("4", "4.5", "5", "6", "8", "9"))
+        rotacional = Fraction(30000, rpm)
+        latencia = rotacional + Fraction(busqueda_txt)
+        valor = Fraction(1000) / latencia
+        respuesta = redondeo_seguro(valor, 0)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"Un disco de {rpm} rpm tiene un tiempo medio de búsqueda de {busqueda_txt} ms; el tiempo de transferencia de un bloque pequeño es despreciable. ¿Cuántas IOPS aleatorias aproximadas puede servir? Redondea al entero.", f"A {rpm} rpm disk has an average seek time of {busqueda_txt} ms; the transfer time of a small block is negligible. Roughly how many random IOPS can it serve? Round to the nearest integer.")
+        lineas = [t(idioma, f"Latencia rotacional media = media vuelta: 60000 / {rpm} / 2 = {_num(rotacional)} ms.", f"Average rotational latency = half a revolution: 60000 / {rpm} / 2 = {_num(rotacional)} ms."), f"{t(idioma, 'Tiempo por operación', 'Time per operation')}: {busqueda_txt} + {_num(rotacional)} = {_num(latencia)} ms.", f"IOPS = 1000 / {_num(latencia)} ≈ {respuesta}."]
+        comprobacion = t(idioma, f"un SSD NVMe hace cientos de miles de IOPS: unas {redondear(Fraction(500000) / Fraction(respuesta), 0)} veces más.", f"an NVMe SSD does hundreds of thousands of IOPS: about {redondear(Fraction(500000) / Fraction(respuesta), 0)} times more.")
+    elif modo == "tbw":
+        tbw, diario = rng.choice((150, 300, 600, 1200, 2400)), rng.choice((20, 40, 50, 100, 200, 500))
+        dias = Fraction(tbw * 1000, diario)
+        anios = dias / 365
+        respuesta = redondeo_seguro(anios, 1)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"Un SSD tiene una resistencia de {tbw} TBW (terabytes escritos, 1 TB = 1000 GB). Si se escriben {diario} GB al día, ¿cuántos años dura hasta agotar la garantía de escritura? Redondea a un decimal.", f"An SSD is rated for {tbw} TBW (terabytes written, 1 TB = 1000 GB). If {diario} GB are written per day, how many years until the write endurance is used up? Round to one decimal.")
+        lineas = [f"{tbw} TB = {tbw * 1000} GB.", f"{tbw * 1000} / {diario} = {_num(dias)} {t(idioma, 'días', 'days')}.", f"/ 365 = {_num(anios)} ≈ {respuesta} {t(idioma, 'años', 'years')}."]
+        comprobacion = t(idioma, f"equivale a {redondear(Fraction(diario) * 365 / 1000, 1)} TB al año frente a {tbw} TB de resistencia.", f"that is {redondear(Fraction(diario) * 365 / 1000, 1)} TB per year against {tbw} TB of endurance.")
+    elif modo == "tiempo_io":
+        operaciones, iops = rng.choice((10000, 50000, 120000, 500000, 1000000)), rng.choice((100, 150, 200, 5000, 20000, 100000))
+        valor = Fraction(operaciones, iops)
+        respuesta = exacto(valor)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"Una tarea hace {operaciones} lecturas aleatorias de 4 KiB en un dispositivo que sirve {iops} IOPS de forma sostenida. ¿Cuántos segundos tarda como mínimo?", f"A job performs {operaciones} random 4 KiB reads on a device that sustains {iops} IOPS. How many seconds does it take at minimum?")
+        lineas = [f"{operaciones} / {iops} = {respuesta} s."]
+        comprobacion = t(idioma, f"son {operaciones * 4} KiB = {_num(Fraction(operaciones * 4, 1024))} MiB leídos; el límite aquí son las operaciones, no el ancho de banda.", f"that is {operaciones * 4} KiB = {_num(Fraction(operaciones * 4, 1024))} MiB read; the limit here is operations, not bandwidth.")
+    else:
+        rpm = rng.choice((5400, 7200, 10000, 15000))
+        valor = Fraction(30000, rpm)
+        respuesta = redondeo_seguro(valor, 2)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"¿Cuál es la latencia rotacional media (ms) de un disco de {rpm} rpm? Redondea a dos decimales.", f"What is the average rotational latency (ms) of a {rpm} rpm disk? Round to two decimals.")
+        lineas = [f"{t(idioma, 'Una vuelta', 'One revolution')}: 60000 / {rpm} = {_num(Fraction(60000, rpm))} ms.", t(idioma, f"De media hay que esperar media vuelta: {_num(Fraction(60000, rpm))} / 2 = {_num(valor)} ≈ {respuesta} ms.", f"On average half a revolution is needed: {_num(Fraction(60000, rpm))} / 2 = {_num(valor)} ≈ {respuesta} ms.")]
+        comprobacion = t(idioma, f"{rpm} rpm = {_num(Fraction(rpm, 60))} vueltas por segundo.", f"{rpm} rpm = {_num(Fraction(rpm, 60))} revolutions per second.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "almacenamiento_io")
+
+
+# --- 61. Tiempo de CPU y jerarquía de memoria -------------------------------------------------------
+
+
+def tiempo_cpu(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("tiempo", "cpi_mezcla", "amat", "amat2", "mips", "frecuencia"))
+    if modo == "tiempo":
+        instrucciones, cpi_txt, ghz_txt = rng.choice((1, 2, 3, 5, 6, 9, 12)), rng.choice(("1", "1.2", "1.5", "2", "2.5", "3")), rng.choice(("1", "1.5", "2", "2.5", "3", "4"))
+        valor = Fraction(instrucciones) * 10**9 * Fraction(cpi_txt) / (Fraction(ghz_txt) * 10**9)
+        respuesta = exacto(valor)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"Un programa ejecuta {instrucciones} × 10^9 instrucciones con un CPI medio de {cpi_txt} en una CPU a {ghz_txt} GHz. ¿Cuántos segundos tarda?", f"A program executes {instrucciones} × 10^9 instructions with an average CPI of {cpi_txt} on a {ghz_txt} GHz CPU. How many seconds does it take?")
+        lineas = [t(idioma, "Tiempo = instrucciones × CPI / frecuencia.", "Time = instructions × CPI / frequency."), f"{instrucciones} × 10^9 × {cpi_txt} = {_num(Fraction(instrucciones) * Fraction(cpi_txt))} × 10^9 {t(idioma, 'ciclos', 'cycles')}.", f"/ ({ghz_txt} × 10^9 {t(idioma, 'ciclos/s', 'cycles/s')}) = {respuesta} s."]
+        comprobacion = t(idioma, f"a {ghz_txt} GHz cada ciclo dura {_num(Fraction(1, Fraction(ghz_txt)))} ns; {_num(Fraction(instrucciones) * Fraction(cpi_txt))} × 10^9 ciclos × {_num(Fraction(1, Fraction(ghz_txt)))} ns = {respuesta} s.", f"at {ghz_txt} GHz each cycle lasts {_num(Fraction(1, Fraction(ghz_txt)))} ns; {_num(Fraction(instrucciones) * Fraction(cpi_txt))} × 10^9 cycles × {_num(Fraction(1, Fraction(ghz_txt)))} ns = {respuesta} s.")
+    elif modo == "cpi_mezcla":
+        porcentajes = rng.choice(((50, 30, 20), (40, 40, 20), (60, 25, 15), (45, 35, 20), (70, 20, 10), (55, 30, 15)))
+        cpis = (rng.choice((1, 1, 2)), rng.choice((2, 3, 4, 5)), rng.choice((2, 3, 4)))
+        valor = sum(Fraction(p, 100) * c for p, c in zip(porcentajes, cpis))
+        respuesta = exacto(valor)
+        _exigir(respuesta is not None, "cpi mezcla")
+        clases = (t(idioma, "ALU", "ALU"), t(idioma, "carga/almacenamiento", "load/store"), t(idioma, "salto", "branch"))
+        instruccion = t(idioma, f"Mezcla de instrucciones de un programa: {porcentajes[0]} % {clases[0]} (CPI {cpis[0]}), {porcentajes[1]} % {clases[1]} (CPI {cpis[1]}) y {porcentajes[2]} % {clases[2]} (CPI {cpis[2]}). ¿Cuál es el CPI medio?", f"Instruction mix of a program: {porcentajes[0]} % {clases[0]} (CPI {cpis[0]}), {porcentajes[1]} % {clases[1]} (CPI {cpis[1]}) and {porcentajes[2]} % {clases[2]} (CPI {cpis[2]}). What is the average CPI?")
+        lineas = [f"{p / 100:g} × {c} = {_num(Fraction(p, 100) * c)}" for p, c in zip(porcentajes, cpis)]
+        lineas.append(f"{' + '.join(_num(Fraction(p, 100) * c) for p, c in zip(porcentajes, cpis))} = {respuesta}.")
+        comprobacion = t(idioma, f"está entre el CPI mínimo ({min(cpis)}) y el máximo ({max(cpis)}), más cerca de la clase mayoritaria.", f"it lies between the minimum CPI ({min(cpis)}) and the maximum ({max(cpis)}), closer to the majority class.")
+    elif modo == "amat":
+        acierto, fallo_txt, penal = rng.choice((1, 2, 3)), rng.choice(("0.01", "0.02", "0.03", "0.05", "0.08", "0.1")), rng.choice((50, 80, 100, 120, 150, 200))
+        valor = acierto + Fraction(fallo_txt) * penal
+        respuesta = exacto(valor)
+        _exigir(respuesta is not None, "amat")
+        instruccion = t(idioma, f"Una caché acierta en {acierto} ciclo(s), falla el {Fraction(fallo_txt) * 100:g} % de las veces y cada fallo cuesta {penal} ciclos adicionales. ¿Cuál es el tiempo medio de acceso a memoria (AMAT) en ciclos?", f"A cache hits in {acierto} cycle(s), misses {Fraction(fallo_txt) * 100:g} % of the time and each miss costs {penal} extra cycles. What is the average memory access time (AMAT) in cycles?")
+        lineas = [t(idioma, "AMAT = tiempo de acierto + tasa de fallos × penalización.", "AMAT = hit time + miss rate × miss penalty."), f"{acierto} + {fallo_txt} × {penal} = {acierto} + {_num(Fraction(fallo_txt) * penal)} = {respuesta}."]
+        comprobacion = t(idioma, f"los fallos, aunque raros, aportan {_num(Fraction(fallo_txt) * penal)} ciclos de media: {redondear(Fraction(fallo_txt) * penal / valor * 100, 1)} % del total.", f"misses, though rare, contribute {_num(Fraction(fallo_txt) * penal)} cycles on average: {redondear(Fraction(fallo_txt) * penal / valor * 100, 1)} % of the total.")
+    elif modo == "amat2":
+        h1, m1_txt, h2, m2_txt, mem = 1, rng.choice(("0.05", "0.1", "0.2")), rng.choice((8, 10, 12, 15)), rng.choice(("0.2", "0.25", "0.4", "0.5")), rng.choice((100, 150, 200))
+        m1, m2 = Fraction(m1_txt), Fraction(m2_txt)
+        valor = h1 + m1 * (h2 + m2 * mem)
+        respuesta = exacto(valor)
+        _exigir(respuesta is not None, "amat2")
+        instruccion = t(idioma, f"Jerarquía de dos niveles: L1 acierta en {h1} ciclo con tasa de fallos {m1_txt}; L2 tarda {h2} ciclos y su tasa de fallos local es {m2_txt}; la memoria principal cuesta {mem} ciclos. ¿Cuál es el AMAT en ciclos?", f"Two-level hierarchy: L1 hits in {h1} cycle with miss rate {m1_txt}; L2 takes {h2} cycles and its local miss rate is {m2_txt}; main memory costs {mem} cycles. What is the AMAT in cycles?")
+        lineas = [t(idioma, "AMAT = h1 + m1 × (h2 + m2 × memoria).", "AMAT = h1 + m1 × (h2 + m2 × memory)."), f"{t(idioma, 'Penalización de L1', 'L1 miss penalty')}: {h2} + {m2_txt} × {mem} = {_num(h2 + m2 * mem)}.", f"{h1} + {m1_txt} × {_num(h2 + m2 * mem)} = {h1} + {_num(m1 * (h2 + m2 * mem))} = {respuesta}."]
+        comprobacion = t(idioma, f"la tasa de fallos global es {m1_txt} × {m2_txt} = {_num(m1 * m2)}: solo esa fracción de accesos llega a memoria.", f"the global miss rate is {m1_txt} × {m2_txt} = {_num(m1 * m2)}: only that fraction of accesses reaches memory.")
+    elif modo == "mips":
+        mhz, cpi_txt = rng.choice((100, 200, 400, 500, 800, 1000, 1200, 2000, 3000)), rng.choice(("1", "1.25", "1.5", "2", "2.5", "4"))
+        valor = Fraction(mhz) / Fraction(cpi_txt)
+        respuesta = exacto(valor)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"¿Cuántos MIPS (millones de instrucciones por segundo) alcanza un procesador a {mhz} MHz con CPI {cpi_txt}?", f"How many MIPS (million instructions per second) does a {mhz} MHz processor with CPI {cpi_txt} reach?")
+        lineas = [t(idioma, "MIPS = frecuencia (MHz) / CPI.", "MIPS = frequency (MHz) / CPI."), f"{mhz} / {cpi_txt} = {respuesta}."]
+        comprobacion = t(idioma, f"{respuesta} × 10^6 instrucciones × {cpi_txt} ciclos = {mhz} × 10^6 ciclos por segundo.", f"{respuesta} × 10^6 instructions × {cpi_txt} cycles = {mhz} × 10^6 cycles per second.")
+    else:
+        instrucciones, cpi_txt, segundos = rng.choice((2, 4, 6, 8, 10, 12, 15)), rng.choice(("1", "1.5", "2", "2.5")), rng.choice((1, 2, 4, 5, 8, 10))
+        valor = Fraction(instrucciones) * Fraction(cpi_txt) / segundos
+        respuesta = exacto(valor)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"Un programa de {instrucciones} × 10^9 instrucciones con CPI {cpi_txt} debe terminar en {segundos} s. ¿Qué frecuencia mínima en GHz necesita la CPU?", f"A program of {instrucciones} × 10^9 instructions with CPI {cpi_txt} must finish in {segundos} s. What minimum frequency in GHz does the CPU need?")
+        lineas = [f"{t(idioma, 'Ciclos', 'Cycles')}: {instrucciones} × 10^9 × {cpi_txt} = {_num(Fraction(instrucciones) * Fraction(cpi_txt))} × 10^9.", f"/ {segundos} s = {respuesta} × 10^9 Hz = {respuesta} GHz."]
+        comprobacion = t(idioma, f"a {respuesta} GHz, {_num(Fraction(instrucciones) * Fraction(cpi_txt))} × 10^9 ciclos tardan exactamente {segundos} s.", f"at {respuesta} GHz, {_num(Fraction(instrucciones) * Fraction(cpi_txt))} × 10^9 cycles take exactly {segundos} s.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "tiempo_cpu")
+
+
+# --- 62. Entropía e información ----------------------------------------------------------------------
+
+ALFABETOS = {10: ("dígitos", "digits"), 26: ("letras minúsculas", "lowercase letters"), 36: ("letras minúsculas y dígitos", "lowercase letters and digits"), 52: ("letras mayúsculas y minúsculas", "upper- and lowercase letters"), 62: ("letras y dígitos", "letters and digits"), 94: ("caracteres ASCII imprimibles", "printable ASCII characters"), 7776: ("palabras de una lista Diceware", "words from a Diceware list")}
+DISTRIBUCIONES_DIADICAS = (((1, 2), (1, 4), (1, 4)), ((1, 2), (1, 4), (1, 8), (1, 8)), ((1, 4), (1, 4), (1, 4), (1, 4)), ((1, 2), (1, 8), (1, 8), (1, 8), (1, 8)), ((1, 4), (1, 4), (1, 8), (1, 8), (1, 8), (1, 8)), ((1, 2), (1, 2)), ((1, 8),) * 8)
+
+
+def _huffman_total(frecuencias: list[int]) -> int:
+    monticulo = list(frecuencias)
+    heapq.heapify(monticulo)
+    total = 0
+    while len(monticulo) > 1:
+        a, b = heapq.heappop(monticulo), heapq.heappop(monticulo)
+        total += a + b
+        heapq.heappush(monticulo, a + b)
+    return total
+
+
+def entropia(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("bits_clave", "longitud_minima", "espacio", "shannon", "bits_para"))
+    if modo in ("bits_clave", "longitud_minima"):
+        alfabeto = rng.choice(sorted(ALFABETOS))
+        nombre = t(idioma, *ALFABETOS[alfabeto])
+        por_simbolo = math.log2(alfabeto)
+        if modo == "bits_clave":
+            longitud = rng.randint(3, 10) if alfabeto == 7776 else rng.randint(4, 24)
+            bits = por_simbolo * longitud
+            if abs(bits * 10 - round(bits * 10) - 0.5) < 1e-6 or abs(bits * 10 - round(bits * 10) + 0.5) < 1e-6:
+                return None
+            respuesta = f"{bits:.1f}".rstrip("0").rstrip(".")
+            _exigir(Fraction(alfabeto) ** longitud >= Fraction(2) ** (math.floor(bits) - 1), "entropía: cota")
+            instruccion = t(idioma, f"Una contraseña de {longitud} símbolos elegidos de forma uniforme e independiente entre {alfabeto} {nombre}. ¿Cuántos bits de entropía tiene? Redondea a un decimal.", f"A password of {longitud} symbols chosen uniformly and independently from {alfabeto} {nombre}. How many bits of entropy does it have? Round to one decimal.")
+            lineas = [t(idioma, f"Cada símbolo aporta log₂({alfabeto}) ≈ {por_simbolo:.4f} bits.", f"Each symbol contributes log₂({alfabeto}) ≈ {por_simbolo:.4f} bits."), f"{longitud} × {por_simbolo:.4f} ≈ {bits:.2f} → {respuesta} bits."]
+            comprobacion = t(idioma, f"equivale a {alfabeto}^{longitud} ≈ 2^{respuesta} combinaciones posibles.", f"that is {alfabeto}^{longitud} ≈ 2^{respuesta} possible combinations.")
+        else:
+            objetivo = rng.choice((32, 40, 48, 56, 64, 72, 80, 96, 100, 112, 128, 160, 192, 256))
+            longitud = math.ceil(objetivo / por_simbolo)
+            while Fraction(alfabeto) ** longitud < Fraction(2) ** objetivo:
+                longitud += 1
+            _exigir(Fraction(alfabeto) ** (longitud - 1) < Fraction(2) ** objetivo <= Fraction(alfabeto) ** longitud, "longitud mínima")
+            respuesta = str(longitud)
+            instruccion = t(idioma, f"¿Cuál es la longitud mínima de una contraseña formada con {alfabeto} {nombre} (uniformes e independientes) para alcanzar al menos {objetivo} bits de entropía?", f"What is the minimum length of a password made of {alfabeto} {nombre} (uniform and independent) to reach at least {objetivo} bits of entropy?")
+            lineas = [f"log₂({alfabeto}) ≈ {por_simbolo:.4f} {t(idioma, 'bits por símbolo', 'bits per symbol')}.", f"{objetivo} / {por_simbolo:.4f} ≈ {objetivo / por_simbolo:.2f} → ⌈·⌉ = {longitud}."]
+            comprobacion = t(idioma, f"{longitud - 1} símbolos darían ≈ {(longitud - 1) * por_simbolo:.1f} bits (< {objetivo}); {longitud} dan ≈ {longitud * por_simbolo:.1f}.", f"{longitud - 1} symbols would give ≈ {(longitud - 1) * por_simbolo:.1f} bits (< {objetivo}); {longitud} give ≈ {longitud * por_simbolo:.1f}.")
+    elif modo == "espacio":
+        alfabeto, longitud = rng.choice((10, 16, 26, 36)), rng.randint(3, 6)
+        esperado = alfabeto**longitud
+        respuesta = str(esperado)
+        nombre = t(idioma, *ALFABETOS[alfabeto]) if alfabeto in ALFABETOS else t(idioma, "dígitos hexadecimales", "hexadecimal digits")
+        instruccion = t(idioma, f"¿Cuántos códigos distintos de {longitud} símbolos se pueden formar con {alfabeto} {nombre}, permitiendo repeticiones?", f"How many distinct {longitud}-symbol codes can be formed from {alfabeto} {nombre}, repetitions allowed?")
+        lineas = [t(idioma, f"Cada posición tiene {alfabeto} opciones independientes.", f"Each position has {alfabeto} independent options."), f"{alfabeto}^{longitud} = {esperado}."]
+        comprobacion = t(idioma, f"son log₂({esperado}) ≈ {math.log2(esperado):.1f} bits de información.", f"that is log₂({esperado}) ≈ {math.log2(esperado):.1f} bits of information.")
+    elif modo == "shannon":
+        distribucion = rng.choice(DISTRIBUCIONES_DIADICAS)
+        simbolos = "abcdefgh"[: len(distribucion)]
+        total = rng.choice((16, 24, 32, 40, 48, 64, 80, 96, 120, 160, 200, 320))
+        frecuencias = [int(Fraction(n, d) * total) for n, d in distribucion]
+        _exigir(sum(frecuencias) == total, "shannon: frecuencias")
+        valor = sum(Fraction(n, d) * (math.log2(d) - math.log2(n)) for n, d in distribucion)
+        valor = Fraction(valor).limit_denominator(1000)
+        huffman = _huffman_total(frecuencias)
+        _exigir(valor * total == huffman, "shannon: Huffman diádico")
+        respuesta = _num(valor)
+        instruccion = t(idioma, f"En un mensaje de {total} símbolos aparecen {', '.join(f'{s}: {f}' for s, f in zip(simbolos, frecuencias))}. ¿Cuál es la entropía de Shannon en bits por símbolo?", f"In a {total}-symbol message the counts are {', '.join(f'{s}: {f}' for s, f in zip(simbolos, frecuencias))}. What is the Shannon entropy in bits per symbol?")
+        lineas = [f"p({s}) = {f}/{total} = 1/{d}; −p·log₂p = (1/{d}) × {int(math.log2(d))} = {_num(Fraction(int(math.log2(d)), d))}" for s, f, (n, d) in zip(simbolos, frecuencias, distribucion)]
+        lineas.append(f"H = {' + '.join(_num(Fraction(int(math.log2(d)), d)) for _, d in distribucion)} = {respuesta} bits.")
+        comprobacion = t(idioma, f"como las probabilidades son potencias de 2, un código de Huffman alcanza exactamente H: {huffman} bits en total / {total} símbolos = {respuesta}; un código fijo usaría {math.ceil(math.log2(len(distribucion)))} bits por símbolo.", f"since the probabilities are powers of 2, a Huffman code achieves exactly H: {huffman} bits in total / {total} symbols = {respuesta}; a fixed-length code would use {math.ceil(math.log2(len(distribucion)))} bits per symbol.")
+    else:
+        n = rng.choice((5, 7, 9, 12, 17, 20, 33, 50, 64, 65, 100, 129, 200, 300, 500, 1000, 1025, 2000, 4096, 5000, 10000, 65537, 100000, 1000000))
+        bits = (n - 1).bit_length()
+        _exigir(2 ** (bits - 1) < n <= 2**bits, "bits para n")
+        respuesta = str(bits)
+        instruccion = t(idioma, f"¿Cuántos bits hacen falta como mínimo para codificar {n} valores distintos?", f"How many bits are needed at minimum to encode {n} distinct values?")
+        lineas = [f"2^{bits - 1} = {2 ** (bits - 1)} < {n} ≤ 2^{bits} = {2**bits}.", f"⌈log₂({n})⌉ = {bits}."]
+        comprobacion = t(idioma, f"con {bits} bits sobran {2**bits - n} códigos sin usar; con {bits - 1} solo habría {2 ** (bits - 1)} códigos para {n} valores.", f"with {bits} bits {2**bits - n} codes are left unused; with {bits - 1} bits there would be only {2 ** (bits - 1)} codes for {n} values.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "entropia")
+
+
+# --- 63. Operaciones con cadenas -------------------------------------------------------------------
+
+
+def cadenas(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("slice", "split", "find", "count", "palindromo", "cesar", "racha", "rotar"))
+    s = "".join(rng.choice("abcde") for _ in range(rng.randint(8, 12)))
+    if modo == "slice":
+        inicio, fin, paso = rng.choice((0, 1, 2, 3, -5, -4)), rng.choice((None, 6, 7, 8, -1, -2)), rng.choice((1, 1, 2, -1))
+        if paso < 0:
+            inicio, fin = rng.choice((None, -1, 7)), rng.choice((None, 1, 2))
+        expresion = f"s[{'' if inicio is None else inicio}:{'' if fin is None else fin}{f':{paso}' if paso != 1 else ''}]"
+        esperado = eval(expresion, {"s": s})
+        if len(esperado) < 2:
+            return None
+        indices = list(range(len(s)))[inicio:fin:paso]
+        _exigir("".join(s[i] for i in indices) == esperado, "slice")
+        instruccion = t(idioma, f"En Python, con `s = \"{s}\"`, ¿qué devuelve `{expresion}`?", f"In Python, with `s = \"{s}\"`, what does `{expresion}` return?")
+        lineas = [t(idioma, f"Índices de s: {' '.join(f'{c}={i}' for i, c in enumerate(s))} (negativos: {' '.join(f'{c}={i - len(s)}' for i, c in enumerate(s))}).", f"Indexes of s: {' '.join(f'{c}={i}' for i, c in enumerate(s))} (negative: {' '.join(f'{c}={i - len(s)}' for i, c in enumerate(s))})."), t(idioma, f"El corte toma las posiciones {_lista(indices)} (fin excluido, paso {paso}).", f"The slice takes positions {_lista(indices)} (end excluded, step {paso})."), f"→ \"{esperado}\""]
+        comprobacion = t(idioma, f"{len(indices)} caracteres: {' '.join(s[i] for i in indices)}.", f"{len(indices)} characters: {' '.join(s[i] for i in indices)}.")
+    elif modo == "split":
+        campos = [rng.choice(("a", "bb", "", "c", "", "dd")) for _ in range(rng.randint(4, 7))]
+        texto = ",".join(campos)
+        esperado = len(texto.split(","))
+        _exigir(esperado == texto.count(",") + 1 == len(campos), "split")
+        instruccion = t(idioma, f"En Python, ¿qué devuelve `len(\"{texto}\".split(\",\"))`?", f"In Python, what does `len(\"{texto}\".split(\",\"))` return?")
+        lineas = [t(idioma, f"split(\",\") devuelve un campo por cada tramo entre comas, incluidos los vacíos: {campos}.", f"split(\",\") returns one field per stretch between commas, empty ones included: {campos}."), t(idioma, f"Hay {texto.count(',')} comas → {texto.count(',')} + 1 = {esperado} campos.", f"There are {texto.count(',')} commas → {texto.count(',')} + 1 = {esperado} fields.")]
+        comprobacion = t(idioma, f"{sum(1 for c in campos if c == '')} de los campos son cadenas vacías; `split()` sin argumento los habría eliminado.", f"{sum(1 for c in campos if c == '')} of the fields are empty strings; `split()` without arguments would have dropped them.")
+        esperado = str(esperado)
+    elif modo == "find":
+        sub = "".join(rng.choice("abcde") for _ in range(2))
+        esperado = s.find(sub)
+        posiciones = [i for i in range(len(s) - 1) if s[i : i + 2] == sub]
+        _exigir((posiciones[0] if posiciones else -1) == esperado, "find")
+        instruccion = t(idioma, f"En Python, ¿qué devuelve `\"{s}\".find(\"{sub}\")`?", f"In Python, what does `\"{s}\".find(\"{sub}\")` return?")
+        lineas = [t(idioma, "find devuelve el índice de la primera aparición, o −1 si no aparece.", "find returns the index of the first occurrence, or −1 if absent."), t(idioma, f"Apariciones de \"{sub}\" (índice inicial): {_lista(posiciones) if posiciones else 'ninguna'}.", f"Occurrences of \"{sub}\" (start index): {_lista(posiciones) if posiciones else 'none'}.")]
+        comprobacion = t(idioma, f"s[{esperado}:{esperado + 2}] = \"{s[esperado:esperado + 2]}\"." if esperado >= 0 else f"ninguna ventana de dos caracteres de \"{s}\" es \"{sub}\".", f"s[{esperado}:{esperado + 2}] = \"{s[esperado:esperado + 2]}\"." if esperado >= 0 else f"no two-character window of \"{s}\" equals \"{sub}\".")
+        esperado = str(esperado)
+    elif modo == "count":
+        letra = rng.choice("abc")
+        s = "".join(rng.choice((letra, letra, letra, "x", "y")) for _ in range(rng.randint(8, 12)))
+        sub = letra * 2
+        esperado = s.count(sub)
+        solapadas = len(re.findall(f"(?={sub})", s))
+        if esperado == 0 or esperado == solapadas:
+            return None
+        _exigir(esperado == len(re.findall(sub, s)), "count")
+        instruccion = t(idioma, f"En Python, ¿qué devuelve `\"{s}\".count(\"{sub}\")`?", f"In Python, what does `\"{s}\".count(\"{sub}\")` return?")
+        rachas = [len(m.group()) for m in re.finditer(f"{letra}+", s)]
+        lineas = [t(idioma, "count cuenta apariciones sin solapamiento: tras encontrar una, sigue buscando después de ella.", "count counts non-overlapping occurrences: after a match it resumes right after it."), t(idioma, f"Rachas de «{letra}»: {_lista(rachas)}; cada racha de longitud L aporta ⌊L/2⌋: {' + '.join(str(r // 2) for r in rachas)} = {esperado}.", f"Runs of \"{letra}\": {_lista(rachas)}; each run of length L contributes ⌊L/2⌋: {' + '.join(str(r // 2) for r in rachas)} = {esperado}.")]
+        comprobacion = t(idioma, f"con solapamiento serían {solapadas} (cada racha aporta L − 1).", f"with overlaps it would be {solapadas} (each run contributes L − 1).")
+        esperado = str(esperado)
+    elif modo == "palindromo":
+        s = "".join(rng.choice("abc") for _ in range(rng.randint(7, 11)))
+        pares = [(i, len(s) - 1 - i) for i in range(len(s) // 2)]
+        distintos = [(i, j) for i, j in pares if s[i] != s[j]]
+        esperado = len(distintos)
+        if esperado == 0:
+            return None
+        lista = list(s)
+        for i, j in distintos:
+            lista[j] = lista[i]
+        _exigir(lista == lista[::-1] and sum(1 for a, b in zip(s, lista) if a != b) == esperado, "palíndromo")
+        instruccion = t(idioma, f"¿Cuál es el mínimo número de caracteres que hay que sustituir en \"{s}\" para convertirla en un palíndromo?", f"What is the minimum number of characters that must be replaced in \"{s}\" to turn it into a palindrome?")
+        lineas = [t(idioma, f"Comparo cada posición i con su simétrica {len(s) - 1}−i: {', '.join(f's[{i}]={s[i]}/s[{j}]={s[j]}' + (' ✗' if s[i] != s[j] else ' ✓') for i, j in pares)}.", f"Compare each position i with its mirror {len(s) - 1}−i: {', '.join(f's[{i}]={s[i]}/s[{j}]={s[j]}' + (' ✗' if s[i] != s[j] else ' ✓') for i, j in pares)}."), t(idioma, f"Cada par distinto necesita exactamente una sustitución: {esperado}.", f"Each mismatched pair needs exactly one replacement: {esperado}.")]
+        comprobacion = t(idioma, f"por ejemplo \"{''.join(lista)}\" se obtiene con {esperado} cambio(s) y es palíndromo{'; el carácter central no influye' if len(s) % 2 else ''}.", f"for instance \"{''.join(lista)}\" is reached with {esperado} change(s) and is a palindrome{'; the middle character does not matter' if len(s) % 2 else ''}.")
+        esperado = str(esperado)
+    elif modo == "cesar":
+        palabra = rng.choice(PALABRAS)
+        k = rng.randint(1, 25)
+        esperado = "".join(chr((ord(c) - 97 + k) % 26 + 97) for c in palabra)
+        _exigir("".join(chr((ord(c) - 97 - k) % 26 + 97) for c in esperado) == palabra, "césar")
+        instruccion = t(idioma, f"Aplica un desplazamiento César de {k} posiciones (a→{chr(97 + k)}) a la palabra \"{palabra}\". ¿Qué cadena resulta?", f"Apply a Caesar shift of {k} positions (a→{chr(97 + k)}) to the word \"{palabra}\". What string results?")
+        lineas = [f"{c} ({ord(c) - 97}) → ({ord(c) - 97} + {k}) mod 26 = {(ord(c) - 97 + k) % 26} → {e}" for c, e in zip(palabra, esperado)]
+        comprobacion = t(idioma, f"desplazar \"{esperado}\" {26 - k} posiciones (o −{k}) devuelve \"{palabra}\".", f"shifting \"{esperado}\" by {26 - k} positions (or −{k}) returns \"{palabra}\".")
+    elif modo == "racha":
+        s = "".join(rng.choice("aab") for _ in range(rng.randint(9, 14)))
+        rachas = [m.group() for m in re.finditer(r"(.)\1*", s)]
+        esperado = max(len(r) for r in rachas)
+        if sum(1 for r in rachas if len(r) == esperado) != 1 or esperado < 3:
+            return None
+        mejor, actual = 1, 1
+        for a, b in zip(s, s[1:]):
+            actual = actual + 1 if a == b else 1
+            mejor = max(mejor, actual)
+        _exigir(mejor == esperado, "racha")
+        instruccion = t(idioma, f"¿Cuál es la longitud de la racha más larga de caracteres idénticos consecutivos en \"{s}\"?", f"What is the length of the longest run of identical consecutive characters in \"{s}\"?")
+        lineas = [t(idioma, f"Rachas: {' | '.join(rachas)} → longitudes {_lista(len(r) for r in rachas)}.", f"Runs: {' | '.join(rachas)} → lengths {_lista(len(r) for r in rachas)}."), f"max = {esperado}."]
+        comprobacion = t(idioma, f"la racha ganadora es \"{next(r for r in rachas if len(r) == esperado)}\" y es la única de longitud {esperado}.", f"the winning run is \"{next(r for r in rachas if len(r) == esperado)}\" and it is the only one of length {esperado}.")
+        esperado = str(esperado)
+    else:
+        k = rng.randint(1, len(s) - 1)
+        esperado = s[k:] + s[:k]
+        if esperado == s:
+            return None
+        _exigir("".join(s[(i + k) % len(s)] for i in range(len(s))) == esperado, "rotar")
+        instruccion = t(idioma, f"Rota la cadena \"{s}\" {k} posiciones a la izquierda (los {k} primeros caracteres pasan al final). ¿Qué cadena resulta?", f"Rotate the string \"{s}\" {k} positions to the left (the first {k} characters move to the end). What string results?")
+        lineas = [f"s[{k}:] = \"{s[k:]}\"", f"s[:{k}] = \"{s[:k]}\"", f"\"{s[k:]}\" + \"{s[:k]}\" = \"{esperado}\""]
+        comprobacion = t(idioma, f"rotar el resultado {len(s) - k} posiciones más a la izquierda (o {k} a la derecha) devuelve \"{s}\".", f"rotating the result {len(s) - k} more positions left (or {k} right) returns \"{s}\".")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, esperado, "cadenas")
+
+
+# --- 64. Conjuntos y principio de inclusión-exclusión -----------------------------------------------
+
+
+def conjuntos(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("union", "interseccion", "diferencia", "simetrica", "encuesta", "tres"))
+    if modo in ("union", "interseccion", "diferencia", "simetrica"):
+        a = sorted(rng.sample(range(1, 16), rng.randint(4, 7)))
+        b = sorted(rng.sample(range(1, 16), rng.randint(4, 7)))
+        sa, sb = set(a), set(b)
+        resultado = {"union": sa | sb, "interseccion": sa & sb, "diferencia": sa - sb, "simetrica": sa ^ sb}[modo]
+        simbolo = {"union": "∪", "interseccion": "∩", "diferencia": "−", "simetrica": "△"}[modo]
+        esperado = len(resultado)
+        _exigir(esperado == {"union": len(sa) + len(sb) - len(sa & sb), "interseccion": sum(1 for x in a if x in sb), "diferencia": len(sa) - len(sa & sb), "simetrica": len(sa) + len(sb) - 2 * len(sa & sb)}[modo], "conjuntos")
+        nombre = {"union": t(idioma, "la unión A ∪ B", "the union A ∪ B"), "interseccion": t(idioma, "la intersección A ∩ B", "the intersection A ∩ B"), "diferencia": t(idioma, "la diferencia A − B (elementos de A que no están en B)", "the difference A − B (elements of A not in B)"), "simetrica": t(idioma, "la diferencia simétrica A △ B (elementos en exactamente uno de los dos)", "the symmetric difference A △ B (elements in exactly one of the two)")}[modo]
+        instruccion = t(idioma, f"A = {{{', '.join(map(str, a))}}} y B = {{{', '.join(map(str, b))}}}. ¿Cuántos elementos tiene {nombre}?", f"A = {{{', '.join(map(str, a))}}} and B = {{{', '.join(map(str, b))}}}. How many elements does {nombre} have?")
+        lineas = [f"A ∩ B = {{{', '.join(map(str, sorted(sa & sb)))}}} → {len(sa & sb)} {t(idioma, 'comunes', 'in common')}.", f"A {simbolo} B = {{{', '.join(map(str, sorted(resultado)))}}}."]
+        formula = {"union": f"|A| + |B| − |A ∩ B| = {len(sa)} + {len(sb)} − {len(sa & sb)} = {esperado}", "interseccion": f"|A ∩ B| = {esperado}", "diferencia": f"|A| − |A ∩ B| = {len(sa)} − {len(sa & sb)} = {esperado}", "simetrica": f"|A| + |B| − 2|A ∩ B| = {len(sa)} + {len(sb)} − 2 × {len(sa & sb)} = {esperado}"}[modo]
+        comprobacion = f"{formula}."
+    elif modo == "encuesta":
+        total = rng.choice((40, 50, 60, 80, 100, 120))
+        ambos = rng.randint(3, 15)
+        solo_p, solo_j = rng.randint(5, 30), rng.randint(5, 30)
+        ninguno = total - ambos - solo_p - solo_j
+        if ninguno < 0:
+            return None
+        p, j = solo_p + ambos, solo_j + ambos
+        objetivo = rng.choice(("solo_p", "ninguno", "alguno"))
+        esperado = {"solo_p": solo_p, "ninguno": ninguno, "alguno": total - ninguno}[objetivo]
+        personas = [("p" if i < p else "") + ("j" if solo_p <= i < solo_p + ambos + solo_j else "") for i in range(total)]
+        _exigir(sum(1 for x in personas if x == "p") == solo_p and sum(1 for x in personas if x == "") == ninguno and sum(1 for x in personas if x) == total - ninguno, "encuesta")
+        pregunta = {"solo_p": t(idioma, "¿Cuántos usan solo Python?", "How many use only Python?"), "ninguno": t(idioma, "¿Cuántos no usan ninguno de los dos?", "How many use neither?"), "alguno": t(idioma, "¿Cuántos usan al menos uno de los dos?", "How many use at least one of the two?")}[objetivo]
+        instruccion = t(idioma, f"En un equipo de {total} personas, {p} usan Python, {j} usan Java y {ambos} usan ambos. {pregunta}", f"In a team of {total} people, {p} use Python, {j} use Java and {ambos} use both. {pregunta}")
+        lineas = [f"{t(idioma, 'Solo Python', 'Only Python')}: {p} − {ambos} = {solo_p}.", f"{t(idioma, 'Solo Java', 'Only Java')}: {j} − {ambos} = {solo_j}.", f"{t(idioma, 'Al menos uno', 'At least one')}: {p} + {j} − {ambos} = {total - ninguno}.", f"{t(idioma, 'Ninguno', 'Neither')}: {total} − {total - ninguno} = {ninguno}."]
+        comprobacion = f"{solo_p} + {ambos} + {solo_j} + {ninguno} = {total}."
+    else:
+        universo = range(1, 21)
+        a, b, c = (set(rng.sample(universo, rng.randint(6, 10))) for _ in range(3))
+        esperado = len(a | b | c)
+        formula = len(a) + len(b) + len(c) - len(a & b) - len(a & c) - len(b & c) + len(a & b & c)
+        _exigir(formula == esperado, "inclusión-exclusión")
+        instruccion = t(idioma, f"Tres conjuntos cumplen |A| = {len(a)}, |B| = {len(b)}, |C| = {len(c)}, |A ∩ B| = {len(a & b)}, |A ∩ C| = {len(a & c)}, |B ∩ C| = {len(b & c)} y |A ∩ B ∩ C| = {len(a & b & c)}. ¿Cuánto vale |A ∪ B ∪ C|?", f"Three sets satisfy |A| = {len(a)}, |B| = {len(b)}, |C| = {len(c)}, |A ∩ B| = {len(a & b)}, |A ∩ C| = {len(a & c)}, |B ∩ C| = {len(b & c)} and |A ∩ B ∩ C| = {len(a & b & c)}. What is |A ∪ B ∪ C|?")
+        lineas = [t(idioma, "Inclusión-exclusión: |A ∪ B ∪ C| = |A| + |B| + |C| − |A ∩ B| − |A ∩ C| − |B ∩ C| + |A ∩ B ∩ C|.", "Inclusion-exclusion: |A ∪ B ∪ C| = |A| + |B| + |C| − |A ∩ B| − |A ∩ C| − |B ∩ C| + |A ∩ B ∩ C|."), f"{len(a)} + {len(b)} + {len(c)} − {len(a & b)} − {len(a & c)} − {len(b & c)} + {len(a & b & c)} = {esperado}."]
+        comprobacion = t(idioma, f"los conjuntos de ejemplo A = {sorted(a)}, B = {sorted(b)}, C = {sorted(c)} tienen esos tamaños y su unión tiene {esperado} elementos.", f"the example sets A = {sorted(a)}, B = {sorted(b)}, C = {sorted(c)} have those sizes and their union has {esperado} elements.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(esperado), "conjuntos")
+
+
+# --- 65. Zonas horarias y tiempo Unix --------------------------------------------------------------
+
+DESFASES = (-8 * 60, -5 * 60, -3 * 60, 0, 60, 120, 180, 330, 480, 540, 570, 600)
+
+
+def _utc_txt(minutos: int) -> str:
+    signo = "+" if minutos >= 0 else "−"
+    horas, resto = divmod(abs(minutos), 60)
+    return f"UTC{signo}{horas}" + (f":{resto:02d}" if resto else "")
+
+
+def zonas_horarias(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("convertir", "vuelo", "epoch_fecha", "epoch_hora", "diferencia"))
+    if modo == "convertir":
+        origen, destino = rng.sample(DESFASES, 2)
+        hora = dt.datetime(2026, 6, 15, rng.randint(0, 23), rng.choice((0, 15, 30, 45)), tzinfo=dt.timezone(dt.timedelta(minutes=origen)))
+        convertida = hora.astimezone(dt.timezone(dt.timedelta(minutes=destino)))
+        minutos_total = (hora.hour * 60 + hora.minute + destino - origen) % 1440
+        _exigir(minutos_total == convertida.hour * 60 + convertida.minute, "zona horaria")
+        esperado = convertida.strftime("%H:%M")
+        dia = convertida.date() - hora.date()
+        instruccion = t(idioma, f"Son las {hora.strftime('%H:%M')} en una zona {_utc_txt(origen)}. ¿Qué hora (HH:MM) es en una zona {_utc_txt(destino)}?", f"It is {hora.strftime('%H:%M')} in a {_utc_txt(origen)} zone. What time (HH:MM) is it in a {_utc_txt(destino)} zone?")
+        lineas = [t(idioma, f"Diferencia: ({_utc_txt(destino)}) − ({_utc_txt(origen)}) = {'+' if destino - origen >= 0 else '−'}{abs(destino - origen) // 60} h {abs(destino - origen) % 60:02d} min.", f"Difference: ({_utc_txt(destino)}) − ({_utc_txt(origen)}) = {'+' if destino - origen >= 0 else '−'}{abs(destino - origen) // 60} h {abs(destino - origen) % 60:02d} min."), f"{hora.strftime('%H:%M')} {'+' if destino - origen >= 0 else '−'} {abs(destino - origen) // 60}:{abs(destino - origen) % 60:02d} = {esperado}" + (t(idioma, " (del día siguiente)", " (the next day)") if dia.days > 0 else t(idioma, " (del día anterior)", " (the previous day)") if dia.days < 0 else "") + "."]
+        comprobacion = t(idioma, f"en UTC son las {hora.astimezone(dt.timezone.utc).strftime('%H:%M')}; sumando {_utc_txt(destino)[3:]} se llega a {esperado}.", f"in UTC it is {hora.astimezone(dt.timezone.utc).strftime('%H:%M')}; adding {_utc_txt(destino)[3:]} gives {esperado}.")
+    elif modo == "vuelo":
+        origen, destino = rng.sample(DESFASES, 2)
+        salida = dt.datetime(2026, 6, 15, rng.randint(5, 23), rng.choice((0, 10, 20, 30, 40, 50)), tzinfo=dt.timezone(dt.timedelta(minutes=origen)))
+        duracion = rng.randint(90, 15 * 60)
+        llegada = (salida + dt.timedelta(minutes=duracion)).astimezone(dt.timezone(dt.timedelta(minutes=destino)))
+        dia_siguiente = llegada.date() > salida.date()
+        reloj = (llegada.hour * 60 + llegada.minute) - (salida.hour * 60 + salida.minute) + (1440 if dia_siguiente else 0)
+        _exigir(reloj - (destino - origen) == duracion, "vuelo")
+        esperado = str(duracion)
+        instruccion = t(idioma, f"Un vuelo sale a las {salida.strftime('%H:%M')} hora local ({_utc_txt(origen)}) y llega a las {llegada.strftime('%H:%M')} hora local ({_utc_txt(destino)}){t(idioma, ' del día siguiente', ' the next day') if dia_siguiente else ''}. ¿Cuántos minutos dura el vuelo?", f"A flight departs at {salida.strftime('%H:%M')} local time ({_utc_txt(origen)}) and lands at {llegada.strftime('%H:%M')} local time ({_utc_txt(destino)}){' the next day' if dia_siguiente else ''}. How many minutes does the flight last?")
+        lineas = [t(idioma, f"Diferencia de relojes: {llegada.strftime('%H:%M')} − {salida.strftime('%H:%M')}{' + 24 h' if dia_siguiente else ''} = {reloj} min.", f"Clock difference: {llegada.strftime('%H:%M')} − {salida.strftime('%H:%M')}{' + 24 h' if dia_siguiente else ''} = {reloj} min."), t(idioma, f"El destino va {'+' if destino - origen >= 0 else '−'}{abs(destino - origen)} min respecto al origen; se descuenta: {reloj} − ({destino - origen}) = {duracion} min.", f"The destination is {'+' if destino - origen >= 0 else '−'}{abs(destino - origen)} min relative to the origin; subtract it: {reloj} − ({destino - origen}) = {duracion} min.")]
+        comprobacion = t(idioma, f"en UTC: sale a las {salida.astimezone(dt.timezone.utc).strftime('%H:%M')} y llega a las {llegada.astimezone(dt.timezone.utc).strftime('%H:%M')}; {duracion} min = {duracion // 60} h {duracion % 60:02d} min.", f"in UTC: departs {salida.astimezone(dt.timezone.utc).strftime('%H:%M')} and lands {llegada.astimezone(dt.timezone.utc).strftime('%H:%M')}; {duracion} min = {duracion // 60} h {duracion % 60:02d} min.")
+    elif modo in ("epoch_fecha", "epoch_hora"):
+        marca = rng.randrange(1_000_000_000, 2_000_000_000)
+        momento = dt.datetime.fromtimestamp(marca, tz=dt.timezone.utc)
+        dias, resto = divmod(marca, 86400)
+        horas, resto_h = divmod(resto, 3600)
+        minutos, segundos = divmod(resto_h, 60)
+        fecha = dt.date(1970, 1, 1) + dt.timedelta(days=dias)
+        _exigir(fecha == momento.date() and (horas, minutos, segundos) == (momento.hour, momento.minute, momento.second), "epoch")
+        if modo == "epoch_fecha":
+            esperado = fecha.isoformat()
+            instruccion = t(idioma, f"¿A qué fecha UTC (AAAA-MM-DD) corresponde la marca de tiempo Unix {marca}?", f"Which UTC date (YYYY-MM-DD) does the Unix timestamp {marca} correspond to?")
+            lineas = [f"{marca} / 86400 = {dias} {t(idioma, 'días completos', 'full days')} ({t(idioma, 'resto', 'remainder')} {resto} s).", t(idioma, f"1970-01-01 + {dias} días = {esperado}.", f"1970-01-01 + {dias} days = {esperado}.")]
+            comprobacion = t(idioma, f"{dias} días son {dias // 365} años y {dias % 365} días aproximadamente (sin contar bisiestos exactos), lo que lleva a {fecha.year}; `datetime.fromtimestamp({marca}, UTC)` da {momento.strftime('%Y-%m-%d %H:%M:%S')}.", f"{dias} days are roughly {dias // 365} years and {dias % 365} days (ignoring exact leap days), which lands in {fecha.year}; `datetime.fromtimestamp({marca}, UTC)` gives {momento.strftime('%Y-%m-%d %H:%M:%S')}.")
+        else:
+            esperado = f"{horas:02d}:{minutos:02d}:{segundos:02d}"
+            instruccion = t(idioma, f"¿Qué hora UTC (HH:MM:SS) marca la marca de tiempo Unix {marca}?", f"What UTC time (HH:MM:SS) does the Unix timestamp {marca} mark?")
+            lineas = [f"{marca} mod 86400 = {resto} {t(idioma, 'segundos desde medianoche', 'seconds since midnight')}.", f"{resto} / 3600 = {horas} h, {t(idioma, 'resto', 'remainder')} {resto_h}; {resto_h} / 60 = {minutos} min, {t(idioma, 'resto', 'remainder')} {segundos} s.", f"→ {esperado}."]
+            comprobacion = f"{horas} × 3600 + {minutos} × 60 + {segundos} = {resto}."
+    else:
+        inicio = rng.randrange(1_600_000_000, 1_800_000_000)
+        duracion = rng.choice((900, 1800, 3600, 5400, 7200, 10800, 86400, 90000, 172800, 259200))
+        fin = inicio + duracion
+        valor = Fraction(duracion, 3600)
+        esperado = _num(valor)
+        _exigir((dt.datetime.fromtimestamp(fin, tz=dt.timezone.utc) - dt.datetime.fromtimestamp(inicio, tz=dt.timezone.utc)).total_seconds() == duracion, "diferencia epoch")
+        instruccion = t(idioma, f"Un trabajo empezó en la marca de tiempo Unix {inicio} y terminó en la {fin}. ¿Cuántas horas duró?", f"A job started at Unix timestamp {inicio} and finished at {fin}. How many hours did it take?")
+        lineas = [f"{fin} − {inicio} = {duracion} s.", f"{duracion} / 3600 = {esperado} h."]
+        comprobacion = t(idioma, f"{duracion} s = {duracion // 60} min; las marcas Unix están en UTC, así que no intervienen zonas ni horario de verano.", f"{duracion} s = {duracion // 60} min; Unix timestamps are in UTC, so no zones or daylight saving are involved.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, esperado, "zonas_horarias")
+
+
+# --- 66. Costes de nube y de API --------------------------------------------------------------------
+
+
+def costes_nube(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("instancia", "almacenamiento", "egreso", "tokens", "funciones", "equilibrio"))
+    if modo == "instancia":
+        precio_txt, horas = rng.choice(("0.0416", "0.0832", "0.096", "0.192", "0.384", "0.768", "1.536", "3.06")), rng.choice((730, 720, 744))
+        valor = Fraction(precio_txt) * horas
+        esperado = _num(valor)
+        instruccion = t(idioma, f"Una instancia cuesta {precio_txt} $/hora bajo demanda. ¿Cuánto cuesta (en dólares) tenerla encendida un mes de {horas} horas?", f"An on-demand instance costs ${precio_txt}/hour. How much (in dollars) does it cost to keep it running for a {horas}-hour month?")
+        lineas = [f"{precio_txt} × {horas} = {esperado}."]
+        comprobacion = t(idioma, f"al año serían ≈ {redondear(valor * 12, 2)} $; apagarla 12 h al día ahorraría la mitad.", f"per year that is ≈ ${redondear(valor * 12, 2)}; switching it off 12 h a day would save half.")
+    elif modo == "almacenamiento":
+        gb, precio_gb_txt, peticiones_mil, precio_pet_txt = rng.choice((100, 250, 500, 1000, 2000, 5000)), rng.choice(("0.023", "0.021", "0.0125", "0.004")), rng.choice((100, 500, 1000, 2000, 10000)), rng.choice(("0.005", "0.0004", "0.01"))
+        coste_gb = Fraction(precio_gb_txt) * gb
+        coste_pet = Fraction(precio_pet_txt) * peticiones_mil
+        valor = coste_gb + coste_pet
+        esperado = _num(valor)
+        instruccion = t(idioma, f"Almacenamiento de objetos: {gb} GB al mes a {precio_gb_txt} $/GB-mes y {peticiones_mil} mil peticiones a {precio_pet_txt} $ por cada mil. ¿Cuál es la factura mensual en dólares?", f"Object storage: {gb} GB per month at ${precio_gb_txt}/GB-month and {peticiones_mil} thousand requests at ${precio_pet_txt} per thousand. What is the monthly bill in dollars?")
+        lineas = [f"{t(idioma, 'Almacenamiento', 'Storage')}: {gb} × {precio_gb_txt} = {_num(coste_gb)}.", f"{t(idioma, 'Peticiones', 'Requests')}: {peticiones_mil} × {precio_pet_txt} = {_num(coste_pet)}.", f"{_num(coste_gb)} + {_num(coste_pet)} = {esperado}."]
+        comprobacion = t(idioma, f"el almacenamiento es el {redondear(coste_gb / valor * 100, 1)} % del total.", f"storage is {redondear(coste_gb / valor * 100, 1)} % of the total.")
+    elif modo == "egreso":
+        gb, gratis, precio_txt = rng.choice((150, 400, 800, 1200, 2500, 5000)), rng.choice((0, 100)), rng.choice(("0.09", "0.085", "0.05", "0.12"))
+        facturables = gb - gratis
+        valor = Fraction(precio_txt) * facturables
+        esperado = _num(valor)
+        instruccion = t(idioma, f"La salida de datos a Internet cuesta {precio_txt} $/GB{f' tras los primeros {gratis} GB gratuitos' if gratis else ''}. ¿Cuánto cuesta (dólares) transferir {gb} GB en un mes?", f"Internet egress costs ${precio_txt}/GB{f' after the first {gratis} free GB' if gratis else ''}. How much (dollars) does transferring {gb} GB in a month cost?")
+        lineas = ([f"{t(idioma, 'GB facturables', 'Billable GB')}: {gb} − {gratis} = {facturables}."] if gratis else []) + [f"{facturables} × {precio_txt} = {esperado}."]
+        comprobacion = t(idioma, f"el coste medio por GB transferido es {redondear(valor / gb, 4)} $.", f"the average cost per transferred GB is ${redondear(valor / gb, 4)}.")
+    elif modo == "tokens":
+        entrada_m, salida_m = rng.choice((Fraction(1, 2), 1, 2, 5, 10, 25, 50)), rng.choice((Fraction(1, 10), Fraction(1, 4), Fraction(1, 2), 1, 2, 5))
+        precio_in, precio_out = rng.choice(("0.25", "0.8", "1", "3", "5", "15")), rng.choice(("1.25", "4", "5", "15", "25", "75"))
+        coste_in, coste_out = Fraction(precio_in) * entrada_m, Fraction(precio_out) * salida_m
+        valor = coste_in + coste_out
+        esperado = _num(valor)
+        instruccion = t(idioma, f"Una API de modelos de lenguaje cobra {precio_in} $ por millón de tokens de entrada y {precio_out} $ por millón de salida. Un lote procesa {_num(entrada_m)} millones de tokens de entrada y genera {_num(salida_m)} millones de salida. ¿Cuánto cuesta en dólares?", f"A language-model API charges ${precio_in} per million input tokens and ${precio_out} per million output tokens. A batch processes {_num(entrada_m)} million input tokens and generates {_num(salida_m)} million output tokens. How much does it cost in dollars?")
+        lineas = [f"{t(idioma, 'Entrada', 'Input')}: {_num(entrada_m)} × {precio_in} = {_num(coste_in)}.", f"{t(idioma, 'Salida', 'Output')}: {_num(salida_m)} × {precio_out} = {_num(coste_out)}.", f"{_num(coste_in)} + {_num(coste_out)} = {esperado}."]
+        comprobacion = t(idioma, f"la salida es {redondear(Fraction(precio_out) / Fraction(precio_in), 1)}× más cara por token que la entrada y supone el {redondear(coste_out / valor * 100, 1)} % del coste.", f"output is {redondear(Fraction(precio_out) / Fraction(precio_in), 1)}× more expensive per token than input and makes up {redondear(coste_out / valor * 100, 1)} % of the cost.")
+    elif modo == "funciones":
+        invocaciones_m, duracion_ms, memoria_txt = rng.choice((1, 2, 5, 10, 20, 50)), rng.choice((100, 200, 250, 500, 800, 1000)), rng.choice(("0.125", "0.25", "0.5", "1", "2"))
+        precio_gbs_txt, precio_m_txt = "0.00002", "0.2"
+        gb_s = Fraction(invocaciones_m) * 10**6 * Fraction(duracion_ms, 1000) * Fraction(memoria_txt)
+        coste_computo = gb_s * Fraction(precio_gbs_txt)
+        coste_pet = Fraction(precio_m_txt) * invocaciones_m
+        valor = coste_computo + coste_pet
+        esperado = _num(valor)
+        instruccion = t(idioma, f"Una plataforma de funciones cobra {precio_gbs_txt} $ por GB-segundo y {precio_m_txt} $ por millón de invocaciones. Una función con {memoria_txt} GB de memoria tarda {duracion_ms} ms y se invoca {invocaciones_m} millones de veces al mes. ¿Cuál es el coste mensual en dólares?", f"A functions platform charges ${precio_gbs_txt} per GB-second and ${precio_m_txt} per million invocations. A function with {memoria_txt} GB of memory runs for {duracion_ms} ms and is invoked {invocaciones_m} million times a month. What is the monthly cost in dollars?")
+        lineas = [f"GB-s: {invocaciones_m} × 10^6 × {_num(Fraction(duracion_ms, 1000))} s × {memoria_txt} GB = {_num(gb_s)}.", f"{t(idioma, 'Cómputo', 'Compute')}: {_num(gb_s)} × {precio_gbs_txt} = {_num(coste_computo)}.", f"{t(idioma, 'Invocaciones', 'Invocations')}: {invocaciones_m} × {precio_m_txt} = {_num(coste_pet)}.", f"{_num(coste_computo)} + {_num(coste_pet)} = {esperado}."]
+        comprobacion = t(idioma, f"el coste total por millón de invocaciones es {redondear(valor / invocaciones_m, 2)} $, de los que {precio_m_txt} $ son la tarifa por peticiones.", f"the total cost per million invocations is ${redondear(valor / invocaciones_m, 2)}, of which ${precio_m_txt} is the request charge.")
+    else:
+        mensual_demanda, descuento = rng.choice((70, 100, 140, 200, 350, 500, 700)), rng.choice((Fraction(30, 100), Fraction(40, 100), Fraction(45, 100), Fraction(60, 100)))
+        mensual_reserva = mensual_demanda * (1 - descuento)
+        anticipo = rng.choice((200, 300, 500, 600, 900, 1200, 1500))
+        ahorro_mensual = mensual_demanda - mensual_reserva
+        meses = math.ceil(Fraction(anticipo) / ahorro_mensual)
+        if meses > 24 or meses < 2:
+            return None
+        _exigir(ahorro_mensual * (meses - 1) < anticipo <= ahorro_mensual * meses, "equilibrio")
+        esperado = str(meses)
+        instruccion = t(idioma, f"Bajo demanda una instancia cuesta {mensual_demanda} $/mes. La reserva exige un pago inicial de {anticipo} $ y rebaja la cuota mensual un {_num(descuento * 100)} %. ¿A partir de qué mes (entero) la reserva ha ahorrado ya más de lo que costó el pago inicial?", f"On demand an instance costs ${mensual_demanda}/month. The reservation requires an upfront payment of ${anticipo} and lowers the monthly fee by {_num(descuento * 100)} %. From which (whole) month onwards has the reservation saved at least as much as the upfront payment cost?")
+        lineas = [f"{t(idioma, 'Cuota con reserva', 'Reserved monthly fee')}: {mensual_demanda} × (1 − {_num(descuento)}) = {_num(mensual_reserva)}.", f"{t(idioma, 'Ahorro mensual', 'Monthly saving')}: {mensual_demanda} − {_num(mensual_reserva)} = {_num(ahorro_mensual)}.", f"{anticipo} / {_num(ahorro_mensual)} = {_num(Fraction(anticipo) / ahorro_mensual)} → ⌈·⌉ = {meses} {t(idioma, 'meses', 'months')}."]
+        comprobacion = t(idioma, f"tras {meses - 1} meses el ahorro es {_num(ahorro_mensual * (meses - 1))} < {anticipo}; tras {meses}, {_num(ahorro_mensual * meses)} ≥ {anticipo}.", f"after {meses - 1} months the saving is {_num(ahorro_mensual * (meses - 1))} < {anticipo}; after {meses}, {_num(ahorro_mensual * meses)} ≥ {anticipo}.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, esperado, "costes_nube")
+
+
+# --- 67. Probabilidad -------------------------------------------------------------------------------
+
+
+def probabilidad(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("dados", "al_menos_uno", "bayes", "colision", "binomial", "sin_reemplazo", "esperanza"))
+    if modo == "dados":
+        k = rng.randint(2, 12)
+        pares = [(a, b) for a in range(1, 7) for b in range(1, 7) if a + b == k]
+        valor = Fraction(len(pares), 36)
+        respuesta = redondeo_seguro(valor, 4)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"Se lanzan dos dados equilibrados de seis caras. ¿Cuál es la probabilidad de que la suma sea {k}? Redondea a cuatro decimales.", f"Two fair six-sided dice are rolled. What is the probability that the sum is {k}? Round to four decimals.")
+        lineas = [t(idioma, "Hay 6 × 6 = 36 resultados equiprobables.", "There are 6 × 6 = 36 equally likely outcomes."), t(idioma, f"Suman {k}: {', '.join(f'({a},{b})' for a, b in pares)} → {len(pares)} casos.", f"Summing to {k}: {', '.join(f'({a},{b})' for a, b in pares)} → {len(pares)} cases."), f"{len(pares)} / 36 = {_num(valor)} ≈ {respuesta}."]
+        comprobacion = t(idioma, f"el número de casos para la suma k es 6 − |k − 7| = 6 − {abs(k - 7)} = {len(pares)}.", f"the number of cases for sum k is 6 − |k − 7| = 6 − {abs(k - 7)} = {len(pares)}.")
+    elif modo == "al_menos_uno":
+        p_txt, n = rng.choice(("0.01", "0.02", "0.05", "0.1", "0.2")), rng.randint(2, 12)
+        p = Fraction(p_txt)
+        valor = 1 - (1 - p) ** n
+        respuesta = redondeo_seguro(valor, 4)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"Un sistema tiene {n} componentes independientes y cada uno falla en un año con probabilidad {p_txt}. ¿Cuál es la probabilidad de que al menos uno falle en el año? Redondea a cuatro decimales.", f"A system has {n} independent components and each fails within a year with probability {p_txt}. What is the probability that at least one fails during the year? Round to four decimals.")
+        lineas = [t(idioma, f"P(ninguno falla) = (1 − {p_txt})^{n} = {_num(1 - p)}^{n} = {redondear((1 - p) ** n, 6)}.", f"P(none fails) = (1 − {p_txt})^{n} = {_num(1 - p)}^{n} = {redondear((1 - p) ** n, 6)}."), f"P({t(idioma, 'al menos uno', 'at least one')}) = 1 − {redondear((1 - p) ** n, 6)} ≈ {respuesta}."]
+        comprobacion = t(idioma, f"la aproximación n·p = {_num(p * n)} sobreestima ligeramente porque cuenta dos veces los fallos simultáneos.", f"the n·p = {_num(p * n)} approximation slightly overestimates because it double-counts simultaneous failures.")
+    elif modo == "bayes":
+        poblacion = 100000
+        prevalencia_txt, sensibilidad_txt, especificidad_txt = rng.choice(("0.001", "0.005", "0.01", "0.02", "0.05")), rng.choice(("0.9", "0.95", "0.99")), rng.choice(("0.9", "0.95", "0.98", "0.99"))
+        prevalencia, sensibilidad, especificidad = Fraction(prevalencia_txt), Fraction(sensibilidad_txt), Fraction(especificidad_txt)
+        enfermos = prevalencia * poblacion
+        sanos = poblacion - enfermos
+        vp, fp = enfermos * sensibilidad, sanos * (1 - especificidad)
+        if any(x.denominator != 1 for x in (enfermos, vp, fp)):
+            return None
+        valor = vp / (vp + fp)
+        respuesta = redondeo_seguro(valor, 3)
+        if respuesta is None:
+            return None
+        formula = prevalencia * sensibilidad / (prevalencia * sensibilidad + (1 - prevalencia) * (1 - especificidad))
+        _exigir(formula == valor, "bayes")
+        instruccion = t(idioma, f"Una prueba detecta un fallo con sensibilidad {sensibilidad_txt} (acierta en los que lo tienen) y especificidad {especificidad_txt} (acierta en los que no). El fallo afecta al {_num(prevalencia * 100)} % de las unidades. Si una unidad da positivo, ¿cuál es la probabilidad de que tenga realmente el fallo? Redondea a tres decimales.", f"A test detects a fault with sensitivity {sensibilidad_txt} (correct on units that have it) and specificity {especificidad_txt} (correct on those that do not). The fault affects {_num(prevalencia * 100)} % of units. If a unit tests positive, what is the probability that it really has the fault? Round to three decimals.")
+        lineas = [t(idioma, f"De {poblacion} unidades: {int(enfermos)} con fallo y {int(sanos)} sin él.", f"Out of {poblacion} units: {int(enfermos)} faulty and {int(sanos)} fine."), t(idioma, f"Verdaderos positivos: {int(enfermos)} × {sensibilidad_txt} = {int(vp)}.", f"True positives: {int(enfermos)} × {sensibilidad_txt} = {int(vp)}."), t(idioma, f"Falsos positivos: {int(sanos)} × (1 − {especificidad_txt}) = {int(fp)}.", f"False positives: {int(sanos)} × (1 − {especificidad_txt}) = {int(fp)}."), f"P({t(idioma, 'fallo | positivo', 'fault | positive')}) = {int(vp)} / ({int(vp)} + {int(fp)}) = {int(vp)} / {int(vp + fp)} ≈ {respuesta}."]
+        comprobacion = t(idioma, f"por Bayes: {prevalencia_txt} × {sensibilidad_txt} / ({prevalencia_txt} × {sensibilidad_txt} + {_num(1 - prevalencia)} × {_num(1 - especificidad)}) = {redondear(formula, 4)}; los falsos positivos dominan cuando la prevalencia es baja.", f"by Bayes: {prevalencia_txt} × {sensibilidad_txt} / ({prevalencia_txt} × {sensibilidad_txt} + {_num(1 - prevalencia)} × {_num(1 - especificidad)}) = {redondear(formula, 4)}; false positives dominate when prevalence is low.")
+    elif modo == "colision":
+        m, n = rng.choice((365, 1000, 256, 65536, 10000)), rng.randint(3, 25)
+        ninguna = Fraction(1)
+        for i in range(n):
+            ninguna *= Fraction(m - i, m)
+        valor = 1 - ninguna
+        respuesta = redondeo_seguro(valor, 4)
+        if respuesta is None or valor < Fraction(1, 10000):
+            return None
+        aproximacion = 1 - math.exp(-n * (n - 1) / (2 * m))
+        instruccion = t(idioma, f"Se asignan {n} identificadores al azar, uniformes e independientes, de un espacio de {m} valores. ¿Cuál es la probabilidad de que al menos dos coincidan? Redondea a cuatro decimales.", f"{n} identifiers are drawn uniformly and independently at random from a space of {m} values. What is the probability that at least two coincide? Round to four decimals.")
+        lineas = [t(idioma, f"P(todos distintos) = ∏ (1 − i/{m}) para i = 0..{n - 1} = {m}/{m} × {m - 1}/{m} × … × {m - n + 1}/{m} ≈ {redondear(ninguna, 6)}.", f"P(all distinct) = ∏ (1 − i/{m}) for i = 0..{n - 1} = {m}/{m} × {m - 1}/{m} × … × {m - n + 1}/{m} ≈ {redondear(ninguna, 6)}."), f"1 − {redondear(ninguna, 6)} ≈ {respuesta}."]
+        comprobacion = t(idioma, f"la aproximación 1 − e^(−n(n−1)/2m) = 1 − e^(−{n * (n - 1)}/{2 * m}) ≈ {aproximacion:.4f} está muy cerca.", f"the approximation 1 − e^(−n(n−1)/2m) = 1 − e^(−{n * (n - 1)}/{2 * m}) ≈ {aproximacion:.4f} is very close.")
+    elif modo == "binomial":
+        n, p_txt = rng.randint(3, 8), rng.choice(("0.5", "0.25", "0.2", "0.1", "0.75"))
+        k = rng.randint(0, n)
+        p = Fraction(p_txt)
+        valor = math.comb(n, k) * p**k * (1 - p) ** (n - k)
+        respuesta = redondeo_seguro(valor, 4)
+        if respuesta is None or valor < Fraction(1, 10000):
+            return None
+        instruccion = t(idioma, f"Cada petición a un servicio falla con probabilidad {p_txt}, de forma independiente. De {n} peticiones, ¿cuál es la probabilidad de que fallen exactamente {k}? Redondea a cuatro decimales.", f"Each request to a service fails with probability {p_txt}, independently. Out of {n} requests, what is the probability that exactly {k} fail? Round to four decimals.")
+        lineas = [t(idioma, f"Binomial: C({n}, {k}) × {p_txt}^{k} × {_num(1 - p)}^{n - k}.", f"Binomial: C({n}, {k}) × {p_txt}^{k} × {_num(1 - p)}^{n - k}."), f"C({n}, {k}) = {math.comb(n, k)}; {p_txt}^{k} = {_decimal_finito(p**k)}; {_num(1 - p)}^{n - k} = {_decimal_finito((1 - p) ** (n - k))}.", f"{math.comb(n, k)} × {_decimal_finito(p**k)} × {_decimal_finito((1 - p) ** (n - k))} = {_decimal_finito(valor)} ≈ {respuesta}."]
+        comprobacion = t(idioma, f"la esperanza de fallos es n·p = {_num(n * p)}; {k} está {'en' if abs(k - n * p) < 1 else 'lejos de'} la zona más probable.", f"the expected number of failures is n·p = {_num(n * p)}; {k} is {'in' if abs(k - n * p) < 1 else 'away from'} the most likely zone.")
+    elif modo == "sin_reemplazo":
+        total, defectuosas = rng.randint(8, 30), rng.randint(2, 8)
+        if defectuosas >= total:
+            return None
+        valor = Fraction(defectuosas * (defectuosas - 1), total * (total - 1))
+        respuesta = redondeo_seguro(valor, 4)
+        if respuesta is None:
+            return None
+        _exigir(valor == Fraction(math.comb(defectuosas, 2), math.comb(total, 2)), "sin reemplazo")
+        instruccion = t(idioma, f"En un lote de {total} piezas hay {defectuosas} defectuosas. Se extraen dos al azar sin reemplazo. ¿Cuál es la probabilidad de que ambas sean defectuosas? Redondea a cuatro decimales.", f"A batch of {total} parts contains {defectuosas} defective ones. Two are drawn at random without replacement. What is the probability that both are defective? Round to four decimals.")
+        lineas = [f"P({t(idioma, 'primera defectuosa', 'first defective')}) = {defectuosas}/{total}.", f"P({t(idioma, 'segunda defectuosa | primera lo era', 'second defective | first was')}) = {defectuosas - 1}/{total - 1}.", f"{defectuosas}/{total} × {defectuosas - 1}/{total - 1} = {defectuosas * (defectuosas - 1)}/{total * (total - 1)} = {_num(valor)} ≈ {respuesta}."]
+        comprobacion = t(idioma, f"por combinaciones: C({defectuosas}, 2) / C({total}, 2) = {math.comb(defectuosas, 2)} / {math.comb(total, 2)}, la misma fracción.", f"by combinations: C({defectuosas}, 2) / C({total}, 2) = {math.comb(defectuosas, 2)} / {math.comb(total, 2)}, the same fraction.")
+    else:
+        valores = sorted(rng.sample(range(0, 10), rng.randint(3, 4)))
+        pesos = [rng.randint(1, 5) for _ in valores]
+        total = sum(pesos)
+        esperanza = sum(Fraction(w, total) * v for w, v in zip(pesos, valores))
+        respuesta = redondeo_seguro(esperanza, 3)
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"El número de reintentos de una operación toma los valores {', '.join(map(str, valores))} con probabilidades {', '.join(f'{w}/{total}' for w in pesos)} respectivamente. ¿Cuál es el valor esperado? Redondea a tres decimales.", f"The number of retries of an operation takes the values {', '.join(map(str, valores))} with probabilities {', '.join(f'{w}/{total}' for w in pesos)} respectively. What is the expected value? Round to three decimals.")
+        lineas = [f"{v} × {w}/{total} = {_num(Fraction(w * v, total))}" for w, v in zip(pesos, valores)]
+        lineas.append(f"E = {' + '.join(_num(Fraction(w * v, total)) for w, v in zip(pesos, valores))} = {_num(esperanza)} ≈ {respuesta}.")
+        comprobacion = t(idioma, f"las probabilidades suman {'+'.join(map(str, pesos))} = {total}/{total} = 1 y la esperanza está entre {valores[0]} y {valores[-1]}.", f"the probabilities add up to {'+'.join(map(str, pesos))} = {total}/{total} = 1 and the expectation lies between {valores[0]} and {valores[-1]}.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "probabilidad")
+
+
+# --- 68. Compresión ----------------------------------------------------------------------------------
+
+
+def compresion(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("rle", "rle_longitud", "huffman", "ratio", "fija_vs_huffman"))
+    if modo in ("rle", "rle_longitud"):
+        texto = ""
+        anterior = ""
+        for _ in range(rng.randint(4, 7)):
+            letra = rng.choice([c for c in "abcd" if c != anterior])
+            texto += letra * rng.randint(1, 6)
+            anterior = letra
+        rachas = [m.group() for m in re.finditer(r"(.)\1*", texto)]
+        codificado = "".join(f"{r[0]}{len(r)}" for r in rachas)
+        _exigir("".join(c * int(n) for c, n in re.findall(r"([a-z])(\d+)", codificado)) == texto, "rle")
+        if modo == "rle":
+            respuesta = codificado
+            instruccion = t(idioma, f"Codifica \"{texto}\" con run-length encoding en el formato <carácter><longitud> por racha (por ejemplo, \"aaab\" → \"a3b1\").", f"Encode \"{texto}\" with run-length encoding in the <character><length> per-run format (e.g. \"aaab\" → \"a3b1\").")
+            lineas = [f"{r} → {r[0]}{len(r)}" for r in rachas]
+            comprobacion = t(idioma, f"las longitudes suman {'+'.join(str(len(r)) for r in rachas)} = {len(texto)}, la longitud original; descodificar devuelve \"{texto}\".", f"the lengths add up to {'+'.join(str(len(r)) for r in rachas)} = {len(texto)}, the original length; decoding returns \"{texto}\".")
+        else:
+            respuesta = str(len(codificado))
+            instruccion = t(idioma, f"\"{texto}\" se codifica con run-length encoding como <carácter><longitud> por racha (\"aaab\" → \"a3b1\"). ¿Cuántos caracteres tiene el texto codificado?", f"\"{texto}\" is run-length encoded as <character><length> per run (\"aaab\" → \"a3b1\"). How many characters does the encoded text have?")
+            lineas = [t(idioma, f"Rachas: {' | '.join(rachas)} → {len(rachas)} rachas.", f"Runs: {' | '.join(rachas)} → {len(rachas)} runs."), t(idioma, f"Cada racha ocupa 2 caracteres (todas las longitudes tienen un dígito): {len(rachas)} × 2 = {len(codificado)}.", f"Each run takes 2 characters (all lengths have one digit): {len(rachas)} × 2 = {len(codificado)}.")]
+            comprobacion = t(idioma, f"el codificado es \"{codificado}\"; frente a {len(texto)} caracteres originales {'ahorra' if len(codificado) < len(texto) else 'no ahorra nada, ocupa'} {abs(len(texto) - len(codificado))} {'' if len(codificado) < len(texto) else 'más'}.", f"the encoding is \"{codificado}\"; against {len(texto)} original characters it {'saves' if len(codificado) < len(texto) else 'saves nothing and costs'} {abs(len(texto) - len(codificado))} {'' if len(codificado) < len(texto) else 'extra'}.").replace("  ", " ")
+    elif modo == "huffman":
+        simbolos = "abcdef"[: rng.randint(4, 6)]
+        frecuencias = [rng.randint(1, 40) for _ in simbolos]
+        total_bits = _huffman_total(frecuencias)
+        monticulo = [(f, i, (s,)) for i, (s, f) in enumerate(zip(simbolos, frecuencias))]
+        heapq.heapify(monticulo)
+        contador = len(monticulo)
+        profundidad = dict.fromkeys(simbolos, 0)
+        while len(monticulo) > 1:
+            fa, _, hojas_a = heapq.heappop(monticulo)
+            fb, _, hojas_b = heapq.heappop(monticulo)
+            for s in hojas_a + hojas_b:
+                profundidad[s] += 1
+            heapq.heappush(monticulo, (fa + fb, contador, hojas_a + hojas_b))
+            contador += 1
+        _exigir(sum(profundidad[s] * f for s, f in zip(simbolos, frecuencias)) == total_bits, "huffman")
+        respuesta = str(total_bits)
+        instruccion = t(idioma, f"Un mensaje tiene estas frecuencias de símbolos: {', '.join(f'{s}: {f}' for s, f in zip(simbolos, frecuencias))}. ¿Cuántos bits ocupa en total con un código de Huffman óptimo?", f"A message has these symbol frequencies: {', '.join(f'{s}: {f}' for s, f in zip(simbolos, frecuencias))}. How many bits does it take in total with an optimal Huffman code?")
+        regla = t(idioma, "El coste total de Huffman es la suma de los pesos de los nodos internos: en cada paso uno los dos pesos menores y sumo el resultado al total.", "The total Huffman cost is the sum of the internal node weights: at each step I merge the two smallest weights and add the result to the total.")
+        pendientes = sorted(frecuencias)
+        lineas, acumulado = [], 0
+        while len(pendientes) > 1:
+            a, b = pendientes[0], pendientes[1]
+            pendientes = sorted(pendientes[2:] + [a + b])
+            acumulado += a + b
+            lineas.append(f"{a} + {b} = {a + b} ({t(idioma, 'acumulado', 'running total')} {acumulado}); {t(idioma, 'quedan', 'remaining')} {_lista(pendientes)}")
+        _exigir(acumulado == total_bits, "huffman: traza")
+        comprobacion = t(idioma, f"con las profundidades resultantes ({', '.join(f'{s}: {profundidad[s]}' for s in simbolos)}) se obtiene Σ f·L = {' + '.join(f'{f}×{profundidad[s]}' for s, f in zip(simbolos, frecuencias))} = {total_bits}; un código fijo de {math.ceil(math.log2(len(simbolos)))} bits usaría {sum(frecuencias) * math.ceil(math.log2(len(simbolos)))}.", f"with the resulting depths ({', '.join(f'{s}: {profundidad[s]}' for s in simbolos)}) Σ f·L = {' + '.join(f'{f}×{profundidad[s]}' for s, f in zip(simbolos, frecuencias))} = {total_bits}; a fixed {math.ceil(math.log2(len(simbolos)))}-bit code would use {sum(frecuencias) * math.ceil(math.log2(len(simbolos)))}.")
+        pasos = regla + "\n\n" + _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+        return Problema(instruccion, pasos, respuesta, "compresion")
+    elif modo == "ratio":
+        original, comprimido = rng.choice((1024, 2048, 4096, 10000, 65536, 100000, 1048576)), None
+        factor = rng.choice((Fraction(1, 2), Fraction(2, 5), Fraction(1, 4), Fraction(3, 10), Fraction(1, 8), Fraction(3, 4), Fraction(1, 5)))
+        comprimido = original * factor
+        if comprimido.denominator != 1:
+            return None
+        comprimido = int(comprimido)
+        pedir_ratio = rng.random() < 0.5
+        if pedir_ratio:
+            valor = Fraction(original, comprimido)
+            respuesta = redondeo_seguro(valor, 2)
+            pregunta = t(idioma, "¿Cuál es la relación de compresión (original / comprimido)? Redondea a dos decimales.", "What is the compression ratio (original / compressed)? Round to two decimals.")
+        else:
+            valor = Fraction(original - comprimido, original) * 100
+            respuesta = redondeo_seguro(valor, 1)
+            pregunta = t(idioma, "¿Qué porcentaje de espacio se ahorra? Redondea a un decimal.", "What percentage of space is saved? Round to one decimal.")
+        if respuesta is None:
+            return None
+        instruccion = t(idioma, f"Un archivo de {original} bytes se comprime a {comprimido} bytes. {pregunta}", f"A {original}-byte file compresses to {comprimido} bytes. {pregunta}")
+        lineas = [f"{original} / {comprimido} = {_num(Fraction(original, comprimido))}" if pedir_ratio else f"({original} − {comprimido}) / {original} = {original - comprimido} / {original} = {_num(Fraction(original - comprimido, original))} → × 100 = {_num(valor)} %"]
+        comprobacion = t(idioma, f"el ahorro es del {_num(Fraction(original - comprimido, original) * 100)} % y la relación {_num(Fraction(original, comprimido))}:1; son dos formas de decir lo mismo.", f"the saving is {_num(Fraction(original - comprimido, original) * 100)} % and the ratio {_num(Fraction(original, comprimido))}:1; two ways of saying the same thing.")
+    else:
+        simbolos = "abcde"[: rng.randint(3, 5)]
+        frecuencias = [rng.randint(1, 30) for _ in simbolos]
+        bits_fijos = math.ceil(math.log2(len(simbolos)))
+        total_fijo = sum(frecuencias) * bits_fijos
+        total_huffman = _huffman_total(frecuencias)
+        esperado = total_fijo - total_huffman
+        if esperado <= 0:
+            return None
+        respuesta = str(esperado)
+        instruccion = t(idioma, f"Frecuencias de símbolos: {', '.join(f'{s}: {f}' for s, f in zip(simbolos, frecuencias))}. ¿Cuántos bits ahorra un código de Huffman óptimo frente a un código de longitud fija mínima?", f"Symbol frequencies: {', '.join(f'{s}: {f}' for s, f in zip(simbolos, frecuencias))}. How many bits does an optimal Huffman code save compared with a minimal fixed-length code?")
+        lineas = [t(idioma, f"Código fijo: ⌈log₂ {len(simbolos)}⌉ = {bits_fijos} bits × {sum(frecuencias)} símbolos = {total_fijo} bits.", f"Fixed code: ⌈log₂ {len(simbolos)}⌉ = {bits_fijos} bits × {sum(frecuencias)} symbols = {total_fijo} bits."), t(idioma, f"Huffman (suma de los pesos de las fusiones): {total_huffman} bits.", f"Huffman (sum of the merge weights): {total_huffman} bits."), f"{total_fijo} − {total_huffman} = {esperado}."]
+        comprobacion = t(idioma, f"el ahorro es del {redondear(Fraction(esperado * 100, total_fijo), 1)} %; Huffman nunca es peor que el código fijo porque este es una de las asignaciones que considera.", f"the saving is {redondear(Fraction(esperado * 100, total_fijo), 1)} %; Huffman is never worse than the fixed code because that is one of the assignments it considers.")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "compresion")
+
+
 # --- Registro y orquestación -----------------------------------------------------------------------
 
 FAMILIAS: dict[str, Generador] = {
@@ -4090,6 +6782,41 @@ FAMILIAS: dict[str, Generador] = {
     "recursion": recursion,
     "red_rendimiento": red_rendimiento,
     "disponibilidad": disponibilidad,
+    "sql_ejecutado": sql_ejecutado,
+    "json_datos": json_datos,
+    "cron": cron,
+    "ieee754": ieee754,
+    "programacion_dinamica": programacion_dinamica,
+    "ordenacion_conteo": ordenacion_conteo,
+    "heap_rpn_pila": heap_rpn_pila,
+    "modular": modular,
+    "vectores_matrices": vectores_matrices,
+    "estadistica": estadistica,
+    "metricas_ml": metricas_ml,
+    "redes_neuronales": redes_neuronales,
+    "llm_memoria": llm_memoria,
+    "limitador_tasa": limitador_tasa,
+    "backoff": backoff,
+    "sharding_quorum": sharding_quorum,
+    "shell_pipeline": shell_pipeline,
+    "ipv6": ipv6,
+    "cache_http": cache_http,
+    "endianness": endianness,
+    "registros_hardware": registros_hardware,
+    "punto_fijo": punto_fijo,
+    "mapa_memoria": mapa_memoria,
+    "logica_digital": logica_digital,
+    "baterias": baterias,
+    "multimedia": multimedia,
+    "almacenamiento_io": almacenamiento_io,
+    "tiempo_cpu": tiempo_cpu,
+    "entropia": entropia,
+    "cadenas": cadenas,
+    "conjuntos": conjuntos,
+    "zonas_horarias": zonas_horarias,
+    "costes_nube": costes_nube,
+    "probabilidad": probabilidad,
+    "compresion": compresion,
 }
 INTENTOS_POR_HUECO = 60
 

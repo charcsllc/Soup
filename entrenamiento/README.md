@@ -109,36 +109,44 @@ Estado de las categorías (el contenido previsto de cada archivo está en `GUIA_
 |---|---|---|---|
 | `01_espanol` | 4 | 120 | completo |
 | `02_programacion` | 12 | 360 | completo |
-| `03_razonamiento` | 4 + 2 GRPO | 120 + 40 + 480 | completo; `06_grpo_ingenieria_generado` lo produce código (`_generador_ingenieria.py`, 33 familias); de cada GRPO las 10 últimas filas se evalúan, el resto se entrena |
+| `03_razonamiento` | 4 + 2 GRPO | 120 + 40 + 3000 | completo; `06_grpo_ingenieria_generado` lo produce código (`_generador_ingenieria.py`, 68 familias); de cada GRPO las 10 últimas filas se evalúan, el resto se entrena |
 | `04_frameworks` | 18 | 540 | completo |
 | `05_sistemas` | 12 | 240 | completo (20 filas por archivo; 1 multiturno y 1 en inglés por archivo) |
 | `06_razonamiento_aplicado` | 0 de 12 | 0 | planificado: temas por archivo en `_fuentes/06_razonamiento_aplicado/PLAN_DEL_BLOQUE.md`; al añadir fuentes, incluir la carpeta en `[datos].carpetas` |
 
-Total: 1900 filas, ≈1,81 M tokens con el tokenizador real (mediana 983 tokens por fila, máximo
-3546). Las filas que superen la longitud que elija la sonda de VRAM se tratan según
+Total: 4420 filas, ≈2,42 M tokens con el tokenizador real (mediana 271 tokens por fila, máximo
+3546; sin el GRPO generado, 1420 filas con mediana 983). Las filas que superen la longitud que elija la sonda de VRAM se tratan según
 `filas_largas` en `entrenamiento.toml` (`truncar` por defecto).
 
 Las filas se escriben con el método a la vista (sin bloques de pensamiento), en español, con
 código completo y verificable, y la seguridad se trata solo desde el lado defensivo.
 
-El GRPO generado (`03_razonamiento/06_grpo_ingenieria_generado.jsonl`, 480 filas, mediana 213
-tokens) es la excepción: no lo escribe nadie a mano. `_fuentes/03_razonamiento/_generador_ingenieria.py`
-define 33 familias de problemas de ingeniería con una única respuesta comprobable (cambios de base,
-desbordamientos, trazas de programas, relleno de structs, fechas, permisos Unix, CIDR, capacidad,
-Little y Amdahl, SQL, regex, semántica de la división, semver, cachés LRU/FIFO, planificación de CPU,
-Dijkstra/BFS, árboles binarios, Luhn/ISBN/XOR, paginación de memoria, electrónica, temporizadores y
-ADC, UTF-8/Base64, tablas de verdad, tablas hash, recursión, red y disponibilidad). Para cada
-instancia aleatoria el código construye el enunciado, la solución paso a paso y la respuesta, y la
-comprueba por un segundo camino (ejecutar el programa, `ipaddress`, la identidad a = qb + r, el
-recorrido en orden del BST…); `tests/test_generador_ingenieria.py` repite esas comprobaciones con
-implementaciones independientes. Un 12 % de las filas va en inglés. Para ampliarlo se añade una
-familia al diccionario `FAMILIAS` (una función `f(rng, idioma) -> Problema | None`) o se sube
-`N_FILAS` en `06_grpo_ingenieria_generado.py`; cambiar la semilla cambia el dataset entero.
+El GRPO generado (`03_razonamiento/06_grpo_ingenieria_generado.jsonl`, 3000 filas, mediana 207
+tokens, máximo 901) es la excepción: no lo escribe nadie a mano.
+`_fuentes/03_razonamiento/_generador_ingenieria.py` define 68 familias de problemas de ingeniería con
+una única respuesta comprobable, repartidas por turnos (unas 44 filas por familia): cambios de base,
+bits, desbordamientos, orden de bytes, registros de hardware, punto fijo e IEEE 754; trazas de
+programas, bucles, recursión, ordenación, montículos, pilas/RPN, programación dinámica, cadenas,
+conjuntos y JSON; structs, paginación, mapas de memoria, cachés LRU/FIFO y planificación de CPU;
+fechas, zonas horarias, tiempo Unix y cron; permisos Unix y tuberías de shell; CIDR, IPv6, red,
+cachés HTTP; SQL (cardinalidad y consultas ejecutadas de verdad en SQLite), regex y semver;
+capacidad, Little y Amdahl, tiempo de CPU y AMAT, E/S y RAID, limitadores de tasa, reintentos con
+backoff, quórums y sharding, disponibilidad y costes de nube/API; combinatoria, probabilidad,
+estadística, aritmética modular, matrices, entropía y compresión; electrónica, baterías,
+microcontroladores, lógica digital, multimedia, métricas de clasificación, tamaño de redes
+neuronales y memoria de modelos de lenguaje. Para cada instancia aleatoria el código construye el
+enunciado, la solución paso a paso y la respuesta, y la comprueba por un segundo camino (ejecutar el
+programa, `ipaddress`, `sqlite3`, `struct`, la identidad a = qb + r, Bellman-Ford frente a Dijkstra…);
+`tests/test_generador_ingenieria.py` repite esas comprobaciones con implementaciones independientes
+(incluida la shell real para las tuberías cuando hay una disponible). Un 11 % de las filas va en inglés.
+Para ampliarlo se añade una familia al diccionario `FAMILIAS` (una función
+`f(rng, idioma) -> Problema | None`) o se sube `N_FILAS` en `06_grpo_ingenieria_generado.py`;
+cambiar la semilla cambia el dataset entero.
 
 ## Tests y verificación
 
 ```bash
-.venv/bin/python -m pytest tests/        # 79 tests, ~35 s en CPU
+.venv/bin/python -m pytest tests/        # 86 tests, ~45 s en CPU
 .venv/bin/python -m motor autotest       # flujo completo con el modelo diminuto
 .venv/bin/ruff check motor/ tests/ iniciar.py _fuentes/generar.py
 .venv/bin/ruff check --ignore E501 _fuentes/03_razonamiento/_generador_ingenieria.py

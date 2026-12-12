@@ -1,13 +1,17 @@
 """GRPO verificable generado por código: problemas de ingeniería con una única respuesta comprobable.
 
 Las filas no están escritas a mano: `_generador_ingenieria.py` (en esta misma carpeta) construye cada
-enunciado, su solución paso a paso y la respuesta final a partir de una semilla fija, con 33 familias:
-cambios de base, bits y desbordamientos, trazas de programas, structs y alineación, fechas, permisos
-Unix, CIDR, capacidad y rendimiento, ley de Amdahl, combinatoria de pruebas, cardinalidad SQL, regex,
-semántica de la división, semver, cachés LRU/FIFO, planificación de CPU, grafos, árboles binarios,
-checksums, memoria paginada, electrónica, microcontroladores, UTF-8/Base64, lógica booleana, tablas
-hash, recursión, rendimiento de red y disponibilidad. Cada respuesta se verifica por un segundo camino
-dentro del generador y otra vez en `tests/test_generador_ingenieria.py`.
+enunciado, su solución paso a paso y la respuesta final a partir de una semilla fija, con 68 familias
+repartidas por turnos. Entre otras: cambios de base, bits, desbordamientos y orden de bytes; trazas de
+programas, bucles, recursión, ordenación, montículos, pilas y programación dinámica; structs, registros de
+hardware, punto fijo, mapas de memoria, paginación y cachés; fechas, zonas horarias, tiempo Unix y cron;
+permisos Unix, tuberías de shell, CIDR, IPv6, rendimiento de red y cachés HTTP; SQL (cardinalidad y
+consultas ejecutadas en SQLite), JSON, regex y cadenas; capacidad, Amdahl, tiempo de CPU, E/S, RAID,
+limitadores de tasa, reintentos, quórums y costes de nube; combinatoria, conjuntos, probabilidad,
+estadística, aritmética modular, matrices, IEEE 754, entropía y compresión; electrónica, baterías,
+microcontroladores, lógica digital, multimedia, métricas de clasificación y tamaño de redes neuronales y de
+modelos de lenguaje. Cada respuesta se verifica por un segundo camino dentro del generador y otra vez en
+`tests/test_generador_ingenieria.py`.
 
 Formato alpaca, como `05_grpo_verificable.py`; las últimas `filas_grpo_evaluacion` filas del JSONL se
 reservan para la evaluación verificable. Cambiar N_FILAS o SEMILLA cambia el dataset entero.
@@ -19,7 +23,7 @@ Regenerar:
 import importlib.util
 from pathlib import Path
 
-N_FILAS = 480
+N_FILAS = 3000
 SEMILLA = 20261212
 
 
