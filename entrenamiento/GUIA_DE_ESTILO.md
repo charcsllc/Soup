@@ -22,8 +22,11 @@ estructura de respuesta y disciplina de verificación.
   lleva barras invertidas (regex, `\n` literal en un ejemplo de código), usa `r"""..."""`.
 - Una fila = un dict `{"messages": [...]}`. Roles permitidos: `system` (opcional, solo
   primero), luego alternancia estricta `user` / `assistant`, terminando en `assistant`.
-- Excepción: el archivo GRPO (`03_razonamiento/05_grpo_verificable.py`) usa formato alpaca
-  `{"instruction", "input", "output"}` y la salida termina en una línea `#### <respuesta>`.
+- Excepción: los archivos GRPO (`03_razonamiento/05_grpo_verificable.py` y
+  `06_grpo_ingenieria_generado.py`) usan formato alpaca `{"instruction", "input", "output"}` y la
+  salida termina en una línea `#### <respuesta>`. El segundo no se escribe a mano:
+  `_generador_ingenieria.py` calcula enunciado, pasos y respuesta a partir de una semilla; para
+  ampliarlo se añade una familia de problemas, no filas.
 - Generar y validar: `python3 -I entrenamiento/_fuentes/generar.py entrenamiento/_fuentes/<categoria>/<nombre>.py`.
   Si imprime `[ERROR]`, corrige y repite hasta ver `[OK]`.
 
@@ -125,7 +128,13 @@ zona horaria/encoding/float, errores de despliegue. `04` diseño: trade-offs, SO
 arquitectura limpia aplicadas (no de catecismo), diseño de APIs, esquemas de datos,
 escalado, migraciones. `05` GRPO: 40 problemas verificables de matemáticas/lógica/
 programación (salida numérica o corta) con solución paso a paso y línea final
-`#### <respuesta>`; respuestas no ambiguas (un número, una palabra, una expresión).
+`#### <respuesta>`; respuestas no ambiguas (un número, una palabra, una expresión). `06` GRPO
+generado por código (`_generador_ingenieria.py`, 480 filas): problemas de ingeniería con
+respuesta comprobable, repartidos entre 33 familias (bases, bits, desbordamientos, trazas,
+structs, fechas, permisos, CIDR, capacidad, Little/Amdahl, SQL, regex, división, semver, cachés,
+planificación, grafos, BST, checksums, memoria, electrónica, microcontroladores, UTF-8/Base64,
+lógica, hash, recursión, red, disponibilidad); la solución la calcula el código y la verifica
+por un segundo camino, con un 12 % de filas en inglés. Se amplía con familias nuevas, no con filas.
 
 **04_frameworks**: por archivo, los frameworks que nombra el archivo. Cubre: estructura de
 proyecto, estado/datos, enrutado, formularios y validación, acceso a datos, autenticación,
@@ -151,6 +160,36 @@ almacenamiento, bases de datos en operación y copias de seguridad. `12` macroin
 centro de datos, virtualización, nube, sistemas distribuidos, mainframe y HPC. No repite lo
 que ya cubren `02_programacion/11` (sintaxis de shell) ni `04_frameworks/13` (Docker,
 Kubernetes, Terraform, CI): aquí el foco es operar y diagnosticar, no el lenguaje.
+
+**06_razonamiento_aplicado**: razonamiento y comprensión aplicados al trabajo diario de
+ingeniería. No enseña APIs nuevas: enseña a **entender antes de actuar** y a **razonar con
+números y con casos concretos**. Cada respuesta muestra el método (qué se pide de verdad →
+qué sé y qué asumo → hipótesis o pasos → decisión → comprobación por un segundo camino) y
+termina con una verificación explícita. `01` comprensión de código: qué hace un fragmento,
+predecir su salida con una traza mental, explicar regex, consultas SQL y pipelines de shell,
+leer código ajeno o legado antes de tocarlo. `02` lectura de errores y trazas: qué dice cada
+línea de un error de compilador, de un stack trace, de un log o de la salida de una
+herramienta de diagnóstico, y qué pista da. `03` requisitos y especificación: convertir una
+petición vaga en una especificación con supuestos explícitos, casos borde enumerados y
+criterios de aceptación. `04` descomposición y planificación: partir una tarea grande en
+pasos ordenados con dependencias, riesgos y verificación. `05` matemáticas aplicadas al
+software: probabilidad, estadística, aritmética modular, coma flotante y álgebra que un
+ingeniero usa de verdad, siempre con números. `06` invariantes y corrección: precondiciones,
+invariantes, terminación, máquinas de estados, tipos que hacen imposibles los estados
+inválidos, equivalencia de refactors. `07` rendimiento razonado: estimar y explicar el coste
+con números (latencias típicas, caché, asignaciones, Amdahl, lectura de perfiles). `08`
+decisiones técnicas y criterio: evaluar afirmaciones y benchmarks, elegir con criterios
+explícitos, deuda técnica, reversibilidad, ADR. `09` algoritmos paso a paso: ejecutar a mano
+tablas de DP, trazas de grafos, estructuras de datos y protocolos, mostrando cada estado.
+`10` GRPO verificable de ingeniería: 40 problemas con respuesta única (salida de un
+fragmento, conteos, bits, redes, unidades, consultas) en formato alpaca con línea final
+`#### <respuesta>`; las 10 últimas filas se reservan para la evaluación. `11` semántica de
+lenguajes: orden de evaluación, ámbitos y cierres, igualdad, mutabilidad y alias, propiedad
+y préstamo, varianza, inferencia, modelos de memoria, explicados por casos. `12`
+concurrencia y sistemas distribuidos razonados: intercalados concretos paso a paso,
+carreras y bloqueos demostrados, orden causal, idempotencia, fallos parciales. No repite los
+temas de `03_razonamiento` ni de `05_sistemas/12`; no incluye temas de seguridad (están en
+`05_sistemas/10`).
 
 ## 8. Lista de comprobación antes de dar un archivo por terminado
 
