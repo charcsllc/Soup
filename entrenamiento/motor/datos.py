@@ -102,8 +102,14 @@ def repartir(
     fraccion_validacion: float,
     semilla: int,
     filas_grpo_evaluacion: int,
+    max_validacion: int | None = None,
 ) -> Particion:
-    """Reparte por archivo (estratificado) y aparta las últimas filas del GRPO para la evaluación."""
+    """Reparte por archivo (estratificado) y aparta las últimas filas del GRPO para la evaluación.
+
+    Con `max_validacion`, la validación se recorta a ese número de filas (elegidas de forma determinista) y las
+    sobrantes vuelven al entrenamiento: la pérdida de validación se mide en cada checkpoint y con un dataset
+    grande costaría más que los propios pasos.
+    """
     entrenamiento: list[Fila] = []
     validacion: list[Fila] = []
     evaluacion: list[dict] = []
@@ -119,6 +125,10 @@ def repartir(
         n_val = int(round(len(candidatas) * fraccion_validacion)) if len(candidatas) >= 5 else 0
         validacion.extend(candidatas[:n_val])
         entrenamiento.extend(candidatas[n_val:])
+    if max_validacion is not None and len(validacion) > max_validacion:
+        _barajar(validacion, semilla, "validacion")
+        entrenamiento.extend(validacion[max_validacion:])
+        del validacion[max_validacion:]
     _barajar(entrenamiento, semilla, "entrenamiento")
     return Particion(entrenamiento, validacion, evaluacion)
 

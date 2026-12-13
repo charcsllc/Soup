@@ -172,7 +172,12 @@ def _particion(cfg: Configuracion):
 
     archivos = leer_carpetas(cfg.raiz, cfg.datos.carpetas, cfg.datos.filas_grpo_evaluacion)
     return repartir(
-        archivos, cfg.raiz, cfg.datos.fraccion_validacion, cfg.datos.semilla, cfg.datos.filas_grpo_evaluacion
+        archivos,
+        cfg.raiz,
+        cfg.datos.fraccion_validacion,
+        cfg.datos.semilla,
+        cfg.datos.filas_grpo_evaluacion,
+        cfg.datos.max_filas_validacion,
     )
 
 

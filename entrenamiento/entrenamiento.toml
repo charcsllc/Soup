@@ -11,8 +11,11 @@ cuantizar_4bit = "auto"
 ple_en_gpu = "auto"
 
 [datos]
-carpetas = ["01_espanol", "02_programacion", "03_razonamiento", "04_frameworks", "05_sistemas"]
+carpetas = ["01_espanol", "02_programacion", "03_razonamiento", "04_frameworks", "05_sistemas", "07_datos_abiertos"]
 fraccion_validacion = 0.10
+# Tope de filas de validación (las sobrantes se entrenan): la pérdida de validación se mide en cada checkpoint
+# y con un dataset grande costaría más que los propios pasos de entrenamiento.
+max_filas_validacion = 400
 semilla = 1234
 # Filas finales del archivo GRPO verificable que se reservan para la evaluación (no se entrenan).
 filas_grpo_evaluacion = 10
@@ -28,7 +31,9 @@ dropout = 0.05
 modulos = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
 [entrenamiento]
-epocas = 3
+# Con ~18 000 filas y ~10 M tokens por época, dos pasadas bastan; una tercera sobre los problemas generados
+# por plantilla favorece la memorización. Sube a 3 si la pérdida de validación sigue bajando al final.
+epocas = 2
 tasa_aprendizaje = 1.5e-4
 # Fracción de los pasos del optimizador dedicada al calentamiento lineal; después, coseno.
 calentamiento = 0.05

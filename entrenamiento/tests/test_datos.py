@@ -69,6 +69,24 @@ def test_repartir_es_determinista(tmp_path: Path):
     assert [f.mensajes for f in a.entrenamiento] != [f.mensajes for f in c.entrenamiento]
 
 
+def test_repartir_recorta_la_validacion_y_devuelve_las_sobrantes_al_entrenamiento(tmp_path: Path):
+    _escribir(tmp_path / "01_a" / "x.jsonl", [_chat(i) for i in range(100)])
+    _escribir(tmp_path / "02_b" / "y.jsonl", [_chat(1000 + i) for i in range(100)])
+    archivos = leer_carpetas(tmp_path, ["01_a", "02_b"], 0)
+    sin_tope = repartir(archivos, tmp_path, 0.5, 3, 0)
+    con_tope = repartir(archivos, tmp_path, 0.5, 3, 0, max_validacion=30)
+    assert len(sin_tope.validacion) == 100 and len(sin_tope.entrenamiento) == 100
+    assert len(con_tope.validacion) == 30 and len(con_tope.entrenamiento) == 170
+
+    def preguntas(filas: list[Fila]) -> list[str]:
+        return [f.mensajes[0]["content"] for f in filas]
+
+    assert set(preguntas(con_tope.validacion)) <= set(preguntas(sin_tope.validacion))
+    assert len(set(preguntas(con_tope.validacion + con_tope.entrenamiento))) == 200  # nada se pierde ni se repite
+    otra_vez = repartir(archivos, tmp_path, 0.5, 3, 0, max_validacion=30)
+    assert preguntas(otra_vez.validacion) == preguntas(con_tope.validacion)
+
+
 def test_sin_jsonl_falla(tmp_path: Path):
     with pytest.raises(ValueError, match="ningún JSONL"):
         leer_carpetas(tmp_path, ["01_a"], 0)

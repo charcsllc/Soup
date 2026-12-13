@@ -40,6 +40,8 @@ estructura de respuesta y disciplina de verificación.
   español, o viceversa.
 - Código: identificadores en inglés (práctica profesional), comentarios y docstrings en el
   idioma de la conversación. Mensajes de error reales se citan tal cual (en inglés).
+- Excepción: el bloque `07_datos_abiertos` (muestras de datasets públicos, §7) va íntegramente
+  en inglés; el reparto 85-90 % español se mide sobre los bloques escritos en el repositorio.
 
 ## 4. Voz del asistente
 
@@ -199,6 +201,18 @@ concurrencia y sistemas distribuidos razonados: intercalados concretos paso a pa
 carreras y bloqueos demostrados, orden causal, idempotencia, fallos parciales. No repite los
 temas de `03_razonamiento` ni de `05_sistemas/12`; no incluye temas de seguridad (están en
 `05_sistemas/10`).
+
+**07_datos_abiertos**: no se escribe a mano. `_fuentes/07_datos_abiertos/_preparar.py` filtra
+fragmentos de dos datasets CC-BY-4.0 de NVIDIA y aplica el mismo validador que el resto. `01`
+GRPO de matemáticas (`nvidia/OpenMathReasoning`, 4500 filas): problemas de olimpiada y universidad
+con respuesta numérica o fraccionaria; se conserva solo la solución final visible, cuyo `\boxed{}`
+debe coincidir con la respuesta esperada, más la línea `#### <respuesta>` (las 10 últimas filas tienen
+respuesta entera y se evalúan). `02` programación (`nvidia/OpenCodeInstruct`, 7000 filas):
+problemas en Python cuya solución superó el 100 % de sus tests unitarios (al menos 3) con la nota
+máxima de corrección lógica del juez, como conversaciones de dos turnos. Todo en inglés, sin bloques
+de pensamiento, sin tokens de control. Se amplía subiendo los objetivos del script o añadiendo
+fragmentos; las fuentes, revisiones, filtros y descartes quedan en `manifiesto.json` y la atribución
+en `ATRIBUCION.md`.
 
 ## 8. Lista de comprobación antes de dar un archivo por terminado
 

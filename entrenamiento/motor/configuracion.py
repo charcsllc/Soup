@@ -27,8 +27,16 @@ class ConfigModelo:
 
 @dataclass(frozen=True)
 class ConfigDatos:
-    carpetas: tuple[str, ...] = ("01_espanol", "02_programacion", "03_razonamiento", "04_frameworks", "05_sistemas")
+    carpetas: tuple[str, ...] = (
+        "01_espanol",
+        "02_programacion",
+        "03_razonamiento",
+        "04_frameworks",
+        "05_sistemas",
+        "07_datos_abiertos",
+    )
     fraccion_validacion: float = 0.10
+    max_filas_validacion: int = 400
     semilla: int = 1234
     filas_grpo_evaluacion: int = 10
     longitudes_candidatas: tuple[int, ...] = (2816, 2560, 2304, 2048, 1792, 1536, 1280, 1024)
@@ -123,6 +131,7 @@ def _datos(seccion: dict[str, Any]) -> ConfigDatos:
     cfg = ConfigDatos(
         carpetas=tuple(seccion.get("carpetas", ConfigDatos.carpetas)),
         fraccion_validacion=float(seccion.get("fraccion_validacion", ConfigDatos.fraccion_validacion)),
+        max_filas_validacion=int(seccion.get("max_filas_validacion", ConfigDatos.max_filas_validacion)),
         semilla=int(seccion.get("semilla", ConfigDatos.semilla)),
         filas_grpo_evaluacion=int(seccion.get("filas_grpo_evaluacion", ConfigDatos.filas_grpo_evaluacion)),
         longitudes_candidatas=tuple(
@@ -132,6 +141,7 @@ def _datos(seccion: dict[str, Any]) -> ConfigDatos:
     )
     _exigir(len(cfg.carpetas) > 0, "[datos].carpetas no puede estar vacío")
     _exigir(0.0 <= cfg.fraccion_validacion < 0.5, "[datos].fraccion_validacion debe estar en [0, 0.5)")
+    _exigir(cfg.max_filas_validacion >= 1, "[datos].max_filas_validacion debe ser al menos 1")
     _exigir(cfg.filas_grpo_evaluacion >= 0, "[datos].filas_grpo_evaluacion no puede ser negativo")
     _exigir(len(cfg.longitudes_candidatas) > 0, "[datos].longitudes_candidatas no puede estar vacío")
     _exigir(all(x >= 64 for x in cfg.longitudes_candidatas), "[datos].longitudes_candidatas: mínimo 64 tokens")

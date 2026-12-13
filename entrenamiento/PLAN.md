@@ -120,8 +120,15 @@ hiperparámetros están en `entrenamiento.toml` y se pueden cambiar sin tocar c�
 
 - Existentes y validados: `01_espanol` (120), `02_programacion` (360), `03_razonamiento`
   (120 + 40 verificables escritos a mano + 6000 verificables generados), `04_frameworks` (540),
-  `05_sistemas` (240). Total 7420 filas y ≈3,31 M tokens; mediana 264 tokens (983 sin el GRPO
-  generado), máximo 3.546.
+  `05_sistemas` (240), `07_datos_abiertos` (4500 problemas de matemáticas verificables + 7000 de
+  programación con tests superados, en inglés, CC-BY-4.0). Total 18 920 filas y ≈10,1 M tokens; mediana
+  413 tokens, máximo 3.546 (sin los dos bloques grandes: 1420 filas con mediana 983).
+- Datos abiertos (`_fuentes/07_datos_abiertos/_preparar.py`): muestras de `nvidia/OpenMathReasoning`
+  (solución final visible, sin bloque de pensamiento, con `\boxed{}` igual a la respuesta esperada y
+  línea `####`) y de `nvidia/OpenCodeInstruct` (solo soluciones con el 100 % de sus tests unitarios
+  superados y nota máxima del juez). Fragmentos parquet con revisión fijada, filtros y recuentos en
+  `manifiesto.json`; atribución en `ATRIBUCION.md`. Son el 61 % de las filas y van en inglés: el
+  español lo sostienen los 7420 ejemplos escritos y generados en el repositorio.
 - GRPO generado por código (`_fuentes/03_razonamiento/_generador_ingenieria.py`): 89 familias
   de problemas de ingeniería parametrizados; el código construye enunciado, solución paso a paso
   y respuesta, y verifica la respuesta por un segundo camino. Se regenera con `generar.py` y se
@@ -146,21 +153,22 @@ hiperparámetros están en `entrenamiento.toml` y se pueden cambiar sin tocar c�
 
 ## 8. Estimación de tiempo
 
-Con ≈3,3 M tokens por época (7420 filas, incluidos `05_sistemas` y el GRPO generado) y 3 épocas, en una RTX 4060 de 8 GB con
+Con ≈10,1 M tokens por época (18 920 filas, incluidos el GRPO generado y los datos abiertos) y 2 épocas, en una RTX 4060 de 8 GB con
 NF4 + LoRA + checkpointing la velocidad esperada está entre 300 y 800 tokens/s (un modelo de 4B
-efectivos recalcula las activaciones y descuantiza NF4 en cada paso): entre 3,5 y 9 horas de
+efectivos recalcula las activaciones y descuantiza NF4 en cada paso): entre 7 y 19 horas de
 entrenamiento, más la descarga de 16 GB. La sonda inicial imprime la cifra real y la ETA antes de
 empezar; cada paso vuelve a imprimirla con el ritmo medido.
 
 ## 9. Estado al cerrar la sesión de 2026-12-12
 
-Hecho y verificado en CPU: motor completo (`motor/`), 110 tests, autotest de extremo a extremo,
+Hecho y verificado en CPU: motor completo (`motor/`), 142 tests, autotest de extremo a extremo,
 `iniciar.py` probado desde cero en una copia limpia con el Python 3.14 del sistema (descarga uv
 con suma comprobada → Python 3.12 gestionado → `.venv` → dependencias con `--torch-backend auto`
 → relanzado del motor), README y configuración.
 
-Datos completos: 52 archivos fuente (50 de conversación y 2 GRPO verificables), 7420 filas
-(≈3,31 M tokens), todos validados con `generar.py` con avisos tratados como errores. El segundo
+Datos completos: 52 archivos fuente (50 de conversación y 2 GRPO verificables) más los 2 archivos de
+datos abiertos del bloque 07: 18 920 filas (≈10,1 M tokens), todos validados con `generar.py` con
+avisos tratados como errores. El segundo
 GRPO (`03_razonamiento/06_grpo_ingenieria_generado`, 6000 filas) lo produce
 `_generador_ingenieria.py`: 89 familias de problemas de ingeniería cuya solución paso a paso y
 respuesta calcula código y comprueba por un segundo camino, con 45 tests propios que repiten las

@@ -29,6 +29,7 @@ def test_las_rutas_absolutas_se_respetan(tmp_path: Path):
     [
         ({"datos": {"longitudes_candidatas": [1024, 2048]}}, "mayor a menor"),
         ({"datos": {"fraccion_validacion": 0.9}}, "fraccion_validacion"),
+        ({"datos": {"max_filas_validacion": 0}}, "max_filas_validacion"),
         ({"datos": {"filas_largas": "ignorar"}}, "filas_largas"),
         ({"lora": {"r": 0}}, "[lora].r"),
         ({"entrenamiento": {"tasa_aprendizaje": 1.0}}, "tasa_aprendizaje"),

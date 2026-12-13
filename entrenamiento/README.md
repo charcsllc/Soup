@@ -38,8 +38,8 @@ del resultado y qué partes no se han podido verificar en una máquina sin GPU.
 | `tests/` | Tests unitarios del motor (CPU, modelo diminuto con el tokenizador real). |
 | `PLAN.md` | Plan, decisiones de diseño, expectativas y estado de verificación. |
 | `GUIA_DE_ESTILO.md` | Reglas de redacción y formato de los datos de entrenamiento. |
-| `_fuentes/` | Fuentes Python (`ROWS = [...]`) de los datasets y `generar.py`, que las valida y convierte a JSONL. |
-| `01_espanol/` … `05_sistemas/` | Los JSONL generados que se entrenan (una mezcla barajada de todas las categorías). |
+| `_fuentes/` | Fuentes Python (`ROWS = [...]`) de los datasets y `generar.py`, que las valida y convierte a JSONL; `07_datos_abiertos/_preparar.py` filtra los datasets públicos. |
+| `01_espanol/` … `07_datos_abiertos/` | Los JSONL que se entrenan (una mezcla barajada de todas las categorías). |
 | `_replay/` | Reservado para datos de repaso; vacío. |
 | `modelos/`, `salida/`, `.venv/`, `.herramientas/` | Los crea el propio comando; están en `.gitignore`. |
 
@@ -113,9 +113,10 @@ Estado de las categorías (el contenido previsto de cada archivo está en `GUIA_
 | `04_frameworks` | 18 | 540 | completo |
 | `05_sistemas` | 12 | 240 | completo (20 filas por archivo; 1 multiturno y 1 en inglés por archivo) |
 | `06_razonamiento_aplicado` | 0 de 12 | 0 | planificado: temas por archivo en `_fuentes/06_razonamiento_aplicado/PLAN_DEL_BLOQUE.md`; al añadir fuentes, incluir la carpeta en `[datos].carpetas` |
+| `07_datos_abiertos` | 2 (1 GRPO) | 4500 + 7000 | completo; muestras verificadas de `nvidia/OpenMathReasoning` y `nvidia/OpenCodeInstruct` (CC-BY-4.0, en inglés) que produce `_fuentes/07_datos_abiertos/_preparar.py`; ver abajo |
 
-Total: 7420 filas, ≈3,31 M tokens con el tokenizador real (mediana 264 tokens por fila, máximo
-3546; sin el GRPO generado, 1420 filas con mediana 983). Las filas que superen la longitud que elija la sonda de VRAM se tratan según
+Total: 18 920 filas, ≈10,1 M tokens con el tokenizador real (mediana 413 tokens por fila, máximo
+3546; sin el GRPO generado ni los datos abiertos, 1420 filas con mediana 983). Las filas que superen la longitud que elija la sonda de VRAM se tratan según
 `filas_largas` en `entrenamiento.toml` (`truncar` por defecto).
 
 Las filas se escriben con el método a la vista (sin bloques de pensamiento), en español, con
@@ -152,10 +153,28 @@ Para ampliarlo se añade una familia al diccionario `FAMILIAS` (una función
 `f(rng, idioma) -> Problema | None`) o se sube `N_FILAS` en `06_grpo_ingenieria_generado.py`;
 cambiar la semilla cambia el dataset entero.
 
+El bloque `07_datos_abiertos` tampoco se escribe a mano: `_fuentes/07_datos_abiertos/_preparar.py`
+descarga fragmentos parquet con revisión fijada de dos datasets de NVIDIA con licencia CC-BY-4.0 y se
+queda solo con lo verificable. De `nvidia/OpenMathReasoning` toma problemas de olimpiada y universidad
+con respuesta numérica o fraccionaria, conserva únicamente la solución final visible (el bloque de
+pensamiento del modelo que la generó se descarta), exige que su `\boxed{}` coincida con la respuesta
+esperada y añade la línea `#### <respuesta>`, de modo que es un GRPO verificable más (sus 10 últimas
+filas, de respuesta entera, se evalúan). De `nvidia/OpenCodeInstruct` toma problemas de programación
+en Python cuya solución superó el 100 % de sus tests unitarios (al menos 3) con la nota máxima de
+corrección del juez, como conversaciones de dos turnos. Ambos van en inglés: son el 61 % de las filas
+y aportan razonamiento largo y código probado; el español lo sostienen los otros 7420 ejemplos. Los
+filtros, descartes y recuentos quedan en `_fuentes/07_datos_abiertos/manifiesto.json` y la atribución
+en `ATRIBUCION.md`. Para regenerarlo hace falta `pyarrow` en el venv y el tokenizador local:
+
+```bash
+.herramientas/uv/uv pip install --python .venv/bin/python pyarrow
+.venv/bin/python -I _fuentes/07_datos_abiertos/_preparar.py        # ~1 GB de parquet en .herramientas/, ~2 min
+```
+
 ## Tests y verificación
 
 ```bash
-.venv/bin/python -m pytest tests/        # 110 tests, ~45 s en CPU
+.venv/bin/python -m pytest tests/        # 142 tests, ~45 s en CPU
 .venv/bin/python -m motor autotest       # flujo completo con el modelo diminuto
 .venv/bin/ruff check motor/ tests/ iniciar.py _fuentes/generar.py
 .venv/bin/ruff check --ignore E501 _fuentes/03_razonamiento/_generador_ingenieria.py
