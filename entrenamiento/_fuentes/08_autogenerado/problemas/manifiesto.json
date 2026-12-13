@@ -1,0 +1,59 @@
+{
+  "semilla": 20261213,
+  "fuentes": {
+    "matematicas_openmathreasoning": {
+      "archivo": "_fuentes/08_autogenerado/problemas/matematicas_openmathreasoning.jsonl",
+      "candidatos": 5264,
+      "problemas": 3000,
+      "descartes": {
+        "sin respuesta extraída": 17997,
+        "respuesta no numérica": 14199,
+        "ya en el bloque 07": 5741,
+        "duplicada o demasiado larga": 674,
+        "boxed distinto de la respuesta esperada": 503,
+        "enunciado vacío o con figura": 81
+      }
+    },
+    "matematicas_acereason": {
+      "archivo": "_fuentes/08_autogenerado/problemas/matematicas_acereason.jsonl",
+      "candidatos": 38761,
+      "problemas": 3000,
+      "descartes": {
+        "respuesta no numérica": 7773,
+        "enunciado vacío o con figura": 1723,
+        "duplicada o demasiado larga": 1328
+      }
+    },
+    "codigo_opencodeinstruct": {
+      "archivo": "_fuentes/08_autogenerado/problemas/codigo_opencodeinstruct.jsonl",
+      "candidatos": 62964,
+      "problemas": 3000,
+      "descartes": {
+        "algún test falló": 113095,
+        "nota del juez insuficiente": 11474,
+        "ya en el bloque 07": 8561,
+        "solución o tests con módulos prohibidos por el ejecutor": 2300,
+        "duplicada o demasiado larga": 1599,
+        "sin bloque de código o demasiado corto": 6,
+        "think o TODO en el texto": 1
+      }
+    },
+    "matematicas_propias": {
+      "archivo": "_fuentes/08_autogenerado/problemas/matematicas_propias.jsonl",
+      "candidatos": 6020,
+      "problemas": 6020,
+      "descartes": {
+        "03_razonamiento/05_grpo_verificable.jsonl": 30,
+        "03_razonamiento/06_grpo_ingenieria_generado.jsonl": 5990
+      }
+    }
+  },
+  "acereason": {
+    "repo": "nvidia/AceReason-Math",
+    "revision": "a5cc41c5ecfc1d4a6571f98ade92d7fec100b2a8",
+    "licencia": "CC-BY-4.0",
+    "archivos": [
+      "math.jsonl"
+    ]
+  }
+}

@@ -16,6 +16,9 @@ from typing import Protocol
 IGNORAR = -100
 INDICACION_VERIFICABLE = "\n\nResuelve paso a paso y termina con una línea exacta `#### <respuesta>`."
 ID_FIN_DE_TURNO = 106  # <turn|> en el tokenizador de Gemma 4 / Nemotron 3.5 Bolt
+ID_INICIO_CANAL = 100  # <|channel> abre el canal de pensamiento que la plantilla renderiza desde `reasoning`
+ID_FIN_CANAL = 101  # <channel|> lo cierra; después viene la respuesta visible
+CAMPO_RAZONAMIENTO = "reasoning"  # nombre que entiende la plantilla de chat del modelo
 
 
 class Tokenizador(Protocol):
@@ -60,15 +63,20 @@ def leer_jsonl(ruta: Path) -> list[dict]:
 
 
 def alpaca_a_mensajes(fila: dict) -> list[dict]:
-    """Convierte una fila alpaca (instruction/input/output) en una conversación de dos turnos."""
+    """Convierte una fila alpaca (instruction/input/output[/reasoning]) en una conversación de dos turnos."""
     pregunta = fila["instruction"].rstrip()
     entrada = (fila.get("input") or "").strip()
     if entrada:
         pregunta = f"{pregunta}\n\n{entrada}"
-    return [
-        {"role": "user", "content": pregunta + INDICACION_VERIFICABLE},
-        {"role": "assistant", "content": fila["output"]},
-    ]
+    asistente = {"role": "assistant", "content": fila["output"]}
+    if fila.get(CAMPO_RAZONAMIENTO):
+        asistente[CAMPO_RAZONAMIENTO] = fila[CAMPO_RAZONAMIENTO]
+    return [{"role": "user", "content": pregunta + INDICACION_VERIFICABLE}, asistente]
+
+
+def tiene_razonamiento(mensajes: Sequence[dict]) -> bool:
+    """True si algún turno del asistente trae razonamiento nativo (campo `reasoning`)."""
+    return any(m.get("role") == "assistant" and m.get(CAMPO_RAZONAMIENTO) for m in mensajes)
 
 
 def es_verificable(ruta: Path) -> bool:
@@ -93,6 +101,21 @@ def leer_carpetas(raiz: Path, carpetas: Sequence[str], filas_grpo_evaluacion: in
                 resultado.append((ruta, filas))
     if not resultado:
         raise ValueError(f"no se encontró ningún JSONL con filas en {raiz} para {list(carpetas)}")
+    return resultado
+
+
+def excluir_filas(
+    archivos: list[tuple[Path, list[dict]]], raiz: Path, excluidas: set[tuple[str, int]]
+) -> list[tuple[Path, list[dict]]]:
+    """Quita las filas (origen relativo, índice) señaladas, por ejemplo por la descontaminación."""
+    if not excluidas:
+        return archivos
+    resultado = []
+    for ruta, filas in archivos:
+        origen = ruta.relative_to(raiz).as_posix()
+        limpias = [f for i, f in enumerate(filas) if (origen, i) not in excluidas]
+        if limpias:
+            resultado.append((ruta, limpias))
     return resultado
 
 
@@ -133,8 +156,10 @@ def repartir(
     return Particion(entrenamiento, validacion, evaluacion)
 
 
-def _ids(tokenizador: Tokenizador, mensajes: list[dict], generacion: bool = False) -> list[int]:
-    salida = tokenizador.apply_chat_template(mensajes, tokenize=True, add_generation_prompt=generacion)
+def _ids(tokenizador: Tokenizador, mensajes: list[dict], generacion: bool = False, pensar: bool = False) -> list[int]:
+    salida = tokenizador.apply_chat_template(
+        mensajes, tokenize=True, add_generation_prompt=generacion, enable_thinking=pensar
+    )
     if hasattr(salida, "keys"):
         salida = salida["input_ids"]
     return [int(x) for x in salida]
@@ -147,15 +172,21 @@ def tokenizar(tokenizador: Tokenizador, fila: Fila, id_fin_de_turno: int = ID_FI
     asistente, los ids de la conversación hasta el turno anterior más el prompt de generación son
     un prefijo de los ids que incluyen el turno completo. Se etiqueta desde ahí hasta el `<turn|>`
     de cierre inclusive; el salto de línea que la plantilla añade después no se aprende.
+
+    Si la fila trae razonamiento nativo (`reasoning` en el último turno del asistente), la plantilla
+    se aplica con el modo de pensamiento activado: el turno de sistema lleva el interruptor
+    `<|think|>` y el asistente abre el canal `<|channel>thought … <channel|>` antes de responder;
+    todo ello forma parte de las etiquetas.
     """
     mensajes = list(fila.mensajes)
-    completo = _ids(tokenizador, mensajes)
+    pensar = tiene_razonamiento(mensajes)
+    completo = _ids(tokenizador, mensajes, pensar=pensar)
     etiquetas = [IGNORAR] * len(completo)
     for indice, mensaje in enumerate(mensajes):
         if mensaje["role"] != "assistant":
             continue
-        prefijo = _ids(tokenizador, mensajes[:indice], generacion=True)
-        hasta = _ids(tokenizador, mensajes[: indice + 1])
+        prefijo = _ids(tokenizador, mensajes[:indice], generacion=True, pensar=pensar)
+        hasta = _ids(tokenizador, mensajes[: indice + 1], pensar=pensar)
         if hasta[: len(prefijo)] != prefijo or completo[: len(hasta)] != hasta:
             raise ValueError(
                 f"{fila.origen}: la plantilla de chat no cumple la propiedad de prefijo en el turno {indice}"
@@ -169,14 +200,31 @@ def tokenizar(tokenizador: Tokenizador, fila: Fila, id_fin_de_turno: int = ID_FI
     return Ejemplo(tuple(completo), tuple(etiquetas), fila.origen)
 
 
-def ajustar_longitud(ejemplo: Ejemplo, max_longitud: int, modo: str) -> Ejemplo | None:
-    """Trunca o descarta los ejemplos que superan `max_longitud`. Devuelve None si no debe usarse."""
+def _canal_abierto(ids: Sequence[int], id_inicio_canal: int, id_fin_canal: int) -> bool:
+    """True si los ids abren un canal de pensamiento que no llegan a cerrar."""
+    return sum(1 for x in ids if x == id_inicio_canal) > sum(1 for x in ids if x == id_fin_canal)
+
+
+def ajustar_longitud(
+    ejemplo: Ejemplo,
+    max_longitud: int,
+    modo: str,
+    id_inicio_canal: int = ID_INICIO_CANAL,
+    id_fin_canal: int = ID_FIN_CANAL,
+) -> Ejemplo | None:
+    """Trunca o descarta los ejemplos que superan `max_longitud`. Devuelve None si no debe usarse.
+
+    Un ejemplo nunca se trunca dentro del canal de pensamiento: el modelo aprendería a pensar sin
+    cerrar nunca el canal ni responder. En ese caso se descarta aunque el modo sea `truncar`.
+    """
     if len(ejemplo.input_ids) <= max_longitud:
         return ejemplo
     if modo == "descartar":
         return None
     recortado = Ejemplo(ejemplo.input_ids[:max_longitud], ejemplo.etiquetas[:max_longitud], ejemplo.origen)
-    return recortado if recortado.tokens_asistente > 0 else None
+    if recortado.tokens_asistente == 0 or _canal_abierto(recortado.input_ids, id_inicio_canal, id_fin_canal):
+        return None
+    return recortado
 
 
 @dataclass

@@ -34,6 +34,7 @@ class ConfigDatos:
         "04_frameworks",
         "05_sistemas",
         "07_datos_abiertos",
+        "08_autogenerado",
     )
     fraccion_validacion: float = 0.10
     max_filas_validacion: int = 400
@@ -45,10 +46,29 @@ class ConfigDatos:
 
 @dataclass(frozen=True)
 class ConfigLora:
-    r: int = 16
-    alpha: int = 32
+    r: int = 32
+    alpha: int = 64
     dropout: float = 0.05
     modulos: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+
+
+@dataclass(frozen=True)
+class ConfigGeneracion:
+    max_nuevos: int = 1536
+    temperatura: float = 0.7
+    top_p: float = 0.95
+    lote: int = 4
+    pensar: bool = False
+    intentos_reparacion: int = 3
+    tiempo_maximo_tests: float = 10.0
+
+
+@dataclass(frozen=True)
+class ConfigRechazo:
+    muestras: int = 4
+    max_por_problema: int = 2
+    limite_problemas: int = 1500
+    incluir_dominados: bool = False
 
 
 @dataclass(frozen=True)
@@ -79,7 +99,21 @@ class Configuracion:
     entrenamiento: ConfigEntrenamiento = field(default_factory=ConfigEntrenamiento)
     salida: Path = RAIZ / "salida"
     gguf: ConfigGguf = field(default_factory=ConfigGguf)
+    generacion: ConfigGeneracion = field(default_factory=ConfigGeneracion)
+    rechazo: ConfigRechazo = field(default_factory=ConfigRechazo)
     raiz: Path = RAIZ
+
+    @property
+    def carpeta_bancos(self) -> Path:
+        return self.raiz / ".herramientas" / "bancos"
+
+    @property
+    def carpeta_problemas(self) -> Path:
+        return self.raiz / "_fuentes" / "08_autogenerado" / "problemas"
+
+    @property
+    def carpeta_autogenerado(self) -> Path:
+        return self.raiz / "08_autogenerado"
 
     @property
     def carpeta_checkpoints(self) -> Path:
@@ -191,6 +225,40 @@ def _entrenamiento(seccion: dict[str, Any]) -> ConfigEntrenamiento:
     return cfg
 
 
+def _generacion(seccion: dict[str, Any]) -> ConfigGeneracion:
+    base = ConfigGeneracion()
+    cfg = ConfigGeneracion(
+        max_nuevos=int(seccion.get("max_nuevos", base.max_nuevos)),
+        temperatura=float(seccion.get("temperatura", base.temperatura)),
+        top_p=float(seccion.get("top_p", base.top_p)),
+        lote=int(seccion.get("lote", base.lote)),
+        pensar=bool(seccion.get("pensar", base.pensar)),
+        intentos_reparacion=int(seccion.get("intentos_reparacion", base.intentos_reparacion)),
+        tiempo_maximo_tests=float(seccion.get("tiempo_maximo_tests", base.tiempo_maximo_tests)),
+    )
+    _exigir(16 <= cfg.max_nuevos <= 32768, "[generacion].max_nuevos debe estar entre 16 y 32768")
+    _exigir(0.0 <= cfg.temperatura <= 2.0, "[generacion].temperatura debe estar en [0, 2]")
+    _exigir(0.0 < cfg.top_p <= 1.0, "[generacion].top_p debe estar en (0, 1]")
+    _exigir(cfg.lote >= 1, "[generacion].lote debe ser al menos 1")
+    _exigir(cfg.intentos_reparacion >= 1, "[generacion].intentos_reparacion debe ser al menos 1")
+    _exigir(cfg.tiempo_maximo_tests > 0, "[generacion].tiempo_maximo_tests debe ser > 0")
+    return cfg
+
+
+def _rechazo(seccion: dict[str, Any]) -> ConfigRechazo:
+    base = ConfigRechazo()
+    cfg = ConfigRechazo(
+        muestras=int(seccion.get("muestras", base.muestras)),
+        max_por_problema=int(seccion.get("max_por_problema", base.max_por_problema)),
+        limite_problemas=int(seccion.get("limite_problemas", base.limite_problemas)),
+        incluir_dominados=bool(seccion.get("incluir_dominados", base.incluir_dominados)),
+    )
+    _exigir(cfg.muestras >= 1, "[rechazo].muestras debe ser al menos 1")
+    _exigir(1 <= cfg.max_por_problema <= cfg.muestras, "[rechazo].max_por_problema debe estar entre 1 y muestras")
+    _exigir(cfg.limite_problemas >= 1, "[rechazo].limite_problemas debe ser al menos 1")
+    return cfg
+
+
 def _gguf(seccion: dict[str, Any]) -> ConfigGguf:
     cfg = ConfigGguf(
         activado=bool(seccion.get("activado", False)),
@@ -211,6 +279,8 @@ def desde_diccionario(bruto: dict[str, Any], raiz: Path = RAIZ) -> Configuracion
         entrenamiento=_entrenamiento(_seccion(bruto, "entrenamiento")),
         salida=_ruta(raiz, salida.get("carpeta", "salida")),
         gguf=_gguf(_seccion(bruto, "gguf")),
+        generacion=_generacion(_seccion(bruto, "generacion")),
+        rechazo=_rechazo(_seccion(bruto, "rechazo")),
         raiz=raiz,
     )
 

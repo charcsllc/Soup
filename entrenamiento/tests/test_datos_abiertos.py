@@ -123,6 +123,34 @@ def test_fila_matematica_descarta_con_motivo(cambios: dict, motivo: str):
     assert fila is None and razon == motivo
 
 
+PENSAMIENTO_LARGO = "Okay, 360 = 2^3 · 3^2 · 5. " + "Each divisor picks one exponent per prime. " * 6
+
+
+def test_fila_matematica_razonada_lleva_el_pensamiento_al_campo_reasoning():
+    corta = "Okay, 360 = 2^3 · 3^2 · 5. Hmm, (3+1)(2+1)(1+1)..."
+    bruta = _mates(generated_solution=_mates()["generated_solution"].replace(corta, PENSAMIENTO_LARGO))
+    fila, motivo = preparar.fila_matematica_razonada(bruta)
+    assert motivo == "ok" and fila is not None
+    assert fila["reasoning"].startswith("Okay, 360") and "<think>" not in fila["reasoning"]
+    assert "<think>" not in fila["output"] and fila["output"].endswith("\n\n#### 24")
+    assert not [e for e in generar.validar_filas([fila] * 30, True) if "duplicado" not in e]
+    assert preparar.texto_de(fila) == fila["instruction"] + "\n" + fila["reasoning"] + "\n" + fila["output"]
+    suelta = preparar.pensamiento_de("<think>\n" + PENSAMIENTO_LARGO + " <think> otra vez\n</think>\nresto")
+    assert suelta is not None and "<think>" not in suelta and suelta.endswith("otra vez")
+
+
+@pytest.mark.parametrize(
+    "solucion, motivo",
+    [
+        (_mates()["generated_solution"], "pensamiento corto o con etiquetas sueltas"),  # pensamiento de 50 caracteres
+        ("<think>abierto \\boxed{24}", "sin bloque de pensamiento cerrado"),
+    ],
+)
+def test_fila_matematica_razonada_descarta_con_motivo(solucion: str, motivo: str):
+    fila, razon = preparar.fila_matematica_razonada(_mates(generated_solution=solucion))
+    assert fila is None and razon == motivo
+
+
 def test_fila_codigo_valida_produce_una_conversacion():
     fila, motivo = preparar.fila_codigo(_codigo())
     assert motivo == "ok" and fila is not None
@@ -196,3 +224,40 @@ def test_los_jsonl_del_bloque_07_cumplen_las_reglas():
     assert manifiesto["fuentes"]["mates"]["filas"] == len(mates)
     assert manifiesto["fuentes"]["codigo"]["filas"] == len(codigo)
     assert all(f["licencia"] == "CC-BY-4.0" for f in manifiesto["fuentes"].values())
+
+
+JSONL_REPARACION = RAIZ / "07_datos_abiertos" / "03_reparacion_opencodeinstruct.jsonl"
+JSONL_RAZONADAS = RAIZ / "07_datos_abiertos" / "04_grpo_matematicas_razonadas_openmathreasoning.jsonl"
+
+
+def _leer(ruta: Path) -> list[dict]:
+    return [json.loads(linea) for linea in ruta.read_text(encoding="utf-8").splitlines() if linea.strip()]
+
+
+@pytest.mark.skipif(not JSONL_REPARACION.is_file(), reason="las reparaciones del bloque 07 no están generadas")
+def test_las_reparaciones_del_bloque_07_son_ejercicios_completos():
+    filas = _leer(JSONL_REPARACION)
+    assert not generar.validar_filas(filas, False)
+    for fila in filas:
+        usuario, asistente = fila["messages"][0]["content"], fila["messages"][1]["content"]
+        assert usuario.count("```python") >= 2 and "assert " in usuario  # código roto + tests (+ los del enunciado)
+        assert asistente.count("```python") == 1 and asistente.rstrip().endswith("```")
+        assert "línea" in asistente.lower() or "line" in asistente.lower()
+    manifiesto = json.loads((RAIZ / "_fuentes" / "07_datos_abiertos" / "manifiesto.json").read_text(encoding="utf-8"))
+    assert manifiesto["fuentes"]["reparaciones"]["filas"] == len(filas)
+    assert manifiesto["fuentes"]["reparaciones"]["licencia"] == "CC-BY-4.0"
+
+
+@pytest.mark.skipif(not JSONL_RAZONADAS.is_file(), reason="las filas razonadas del bloque 07 no están generadas")
+def test_las_filas_razonadas_del_bloque_07_usan_el_canal_nativo():
+    filas = _leer(JSONL_RAZONADAS)
+    assert not generar.validar_filas(filas, True)
+    assert all(f["reasoning"] and "<think>" not in f["reasoning"] and "<think>" not in f["output"] for f in filas)
+    assert all(re.search(r"^#### -?\d+$", f["output"], flags=re.M) for f in filas[-10:])
+    for fila in filas:
+        caja = preparar.respuesta_sencilla(preparar.ultimo_boxed(fila["output"]))
+        assert caja == fila["output"].rsplit("#### ", 1)[1].strip()
+    enunciados_01 = {preparar.clave_de_duplicado(f) for f in _leer(JSONL_MATES)} if JSONL_MATES.is_file() else set()
+    assert not enunciados_01 & {preparar.clave_de_duplicado(f) for f in filas}  # problemas distintos del archivo 01
+    manifiesto = json.loads((RAIZ / "_fuentes" / "07_datos_abiertos" / "manifiesto.json").read_text(encoding="utf-8"))
+    assert manifiesto["fuentes"]["mates_razonadas"]["filas"] == len(filas)

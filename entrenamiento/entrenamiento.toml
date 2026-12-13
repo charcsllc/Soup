@@ -11,7 +11,12 @@ cuantizar_4bit = "auto"
 ple_en_gpu = "auto"
 
 [datos]
-carpetas = ["01_espanol", "02_programacion", "03_razonamiento", "04_frameworks", "05_sistemas", "07_datos_abiertos"]
+# 08_autogenerado la llena `python -m motor rechazo` (soluciones del propio modelo verificadas); hasta entonces
+# el motor avisa de que no existe y sigue.
+carpetas = [
+  "01_espanol", "02_programacion", "03_razonamiento", "04_frameworks", "05_sistemas",
+  "07_datos_abiertos", "08_autogenerado",
+]
 fraccion_validacion = 0.10
 # Tope de filas de validación (las sobrantes se entrenan): la pérdida de validación se mide en cada checkpoint
 # y con un dataset grande costaría más que los propios pasos de entrenamiento.
@@ -25,8 +30,10 @@ longitudes_candidatas = [2816, 2560, 2304, 2048, 1792, 1536, 1280, 1024]
 filas_largas = "truncar"
 
 [lora]
-r = 16
-alpha = 32
+# r=32 (alpha/r = 2, misma escala que antes): con ~11 M tokens de razonamiento largo y código, r=16 se queda
+# corto; el estado del optimizador sube a ~0,6 GB y la sonda de VRAM lo tiene en cuenta al elegir la longitud.
+r = 32
+alpha = 64
 dropout = 0.05
 modulos = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
@@ -49,6 +56,28 @@ semilla = 1234
 
 [salida]
 carpeta = "salida"
+
+[generacion]
+# Parámetros de muestreo para `banco`, `rechazo` y `resolver` (no afectan al entrenamiento).
+max_nuevos = 1536
+temperatura = 0.7
+top_p = 0.95
+# Conversaciones por llamada a generate (× muestras). Bájalo si la generación se queda sin VRAM.
+lote = 4
+# Activar el modo de razonamiento nativo del modelo (canal de pensamiento) en los prompts de generación.
+pensar = false
+# Reintentos del bucle código → tests → fallo → corrección en `resolver` y `banco --intentos`.
+intentos_reparacion = 3
+tiempo_maximo_tests = 10.0
+
+[rechazo]
+# Bucle de rechazo con verificador (`python -m motor rechazo --ronda N`): soluciones por problema, cuántas
+# correctas distintas se guardan por problema y cuántos problemas se muestrean por ronda.
+muestras = 4
+max_por_problema = 2
+limite_problemas = 1500
+# Los problemas que el modelo ya resuelve siempre (tasa 1.0) no enseñan nada nuevo; se saltan salvo que se pida.
+incluir_dominados = false
 
 [gguf]
 # Exportación opcional con llama.cpp. No verificada en la máquina donde se escribió el motor.

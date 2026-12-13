@@ -121,14 +121,27 @@ hiperparámetros están en `entrenamiento.toml` y se pueden cambiar sin tocar c�
 - Existentes y validados: `01_espanol` (120), `02_programacion` (360), `03_razonamiento`
   (120 + 40 verificables escritos a mano + 6000 verificables generados), `04_frameworks` (540),
   `05_sistemas` (240), `07_datos_abiertos` (4500 problemas de matemáticas verificables + 7000 de
-  programación con tests superados, en inglés, CC-BY-4.0). Total 18 920 filas y ≈10,1 M tokens; mediana
-  413 tokens, máximo 3.546 (sin los dos bloques grandes: 1420 filas con mediana 983).
+  programación con tests superados + 1500 ejercicios de depuración verificados + 500 problemas con
+  razonamiento nativo; CC-BY-4.0). Total 20 920 filas y ≈12,2 M tokens; mediana 453 tokens, máximo
+  3.546 (sin los bloques grandes: 1420 filas con mediana 983).
 - Datos abiertos (`_fuentes/07_datos_abiertos/_preparar.py`): muestras de `nvidia/OpenMathReasoning`
   (solución final visible, sin bloque de pensamiento, con `\boxed{}` igual a la respuesta esperada y
   línea `####`) y de `nvidia/OpenCodeInstruct` (solo soluciones con el 100 % de sus tests unitarios
   superados y nota máxima del juez). Fragmentos parquet con revisión fijada, filtros y recuentos en
-  `manifiesto.json`; atribución en `ATRIBUCION.md`. Son el 61 % de las filas y van en inglés: el
-  español lo sostienen los 7420 ejemplos escritos y generados en el repositorio.
+  `manifiesto.json`; atribución en `ATRIBUCION.md`. El archivo 04 (500 filas, hasta 2000 tokens)
+  conserva el bloque de pensamiento de la solución en el campo `reasoning`: entrena el canal de
+  razonamiento nativo del modelo con trazas de licencia compatible, no escritas aquí.
+- Depuración verificada (`_fuentes/07_datos_abiertos/_reparaciones.py`, archivo 03, 1500 filas): a una
+  solución que pasa sus tests se le aplica una mutación mecánica de un token (`_mutaciones.py`), se
+  ejecutan los tests contra el mutante en el ejecutor aislado y, si fallan, la fila pide localizar y
+  corregir el error a partir del traceback real. Enseña la mitad del trabajo que los demás datos no
+  cubren: leer un fallo y volver al código. 15 % en inglés, el resto en español.
+- Bloque `08_autogenerado`: vacío hasta la primera ronda de `rechazo` en la máquina con GPU. Sus
+  problemas de partida (`_fuentes/08_autogenerado/problemas/`, 15 020: 3000 de OpenMathReasoning,
+  3000 de AceReason-Math, 3000 de OpenCodeInstruct y los 6020 verificables propios sin las filas de
+  evaluación) están preparados y excluyen lo ya usado en el bloque 07. El inglés es ahora el 63 % de
+  las filas; el español lo sostienen los 7420 ejemplos escritos y generados en el repositorio más las
+  1275 reparaciones en español.
 - GRPO generado por código (`_fuentes/03_razonamiento/_generador_ingenieria.py`): 89 familias
   de problemas de ingeniería parametrizados; el código construye enunciado, solución paso a paso
   y respuesta, y verifica la respuesta por un segundo camino. Se regenera con `generar.py` y se
@@ -147,28 +160,83 @@ hiperparámetros están en `entrenamiento.toml` y se pueden cambiar sin tocar c�
   troceada, máscara por prefijos sobre los datos reales, checkpoint y reanudación, fusión en sitio
   equivalente a base + adaptador, generación, y los tests de `entrenamiento/tests/` sobre un
   modelo Gemma 4 diminuto con el tokenizador real.
+- Verificado también (2026-12-13): el ejecutor aislado (límites de tiempo y memoria, lista de
+  rechazo, sin entrada estándar), los verificadores de respuesta y código, el bucle de corrección
+  por tests y la votación con un generador guionizado, la generación por lotes con el modelo
+  diminuto (incluido el canal de pensamiento), la tokenización de filas con `reasoning` con la
+  plantilla real (el canal queda dentro de la pérdida y nunca se trunca por dentro), la descarga y
+  lectura de los cuatro bancos externos, la descontaminación por 8-gramas, y las 1500 reparaciones
+  ejecutadas de verdad (el original pasa, el mutante falla).
 - No verificable aquí: la ejecución en GPU (pico de VRAM real, velocidad, ETA), la descarga de
-  16 GB y la exportación GGUF. El motor está escrito para informar de cada una de esas cosas en
-  la primera ejecución real y para fallar pronto con un mensaje accionable si algo no cabe.
+  16 GB, la exportación GGUF, la exactitud del modelo real en los bancos y el rendimiento de una
+  ronda de rechazo. El motor está escrito para informar de cada una de esas cosas en la primera
+  ejecución real y para fallar pronto con un mensaje accionable si algo no cabe.
 
 ## 8. Estimación de tiempo
 
-Con ≈10,1 M tokens por época (18 920 filas, incluidos el GRPO generado y los datos abiertos) y 2 épocas, en una RTX 4060 de 8 GB con
-NF4 + LoRA + checkpointing la velocidad esperada está entre 300 y 800 tokens/s (un modelo de 4B
-efectivos recalcula las activaciones y descuantiza NF4 en cada paso): entre 7 y 19 horas de
-entrenamiento, más la descarga de 16 GB. La sonda inicial imprime la cifra real y la ETA antes de
-empezar; cada paso vuelve a imprimirla con el ritmo medido.
+Con ≈12,2 M tokens por época (20 920 filas, incluidos el GRPO generado y los datos abiertos) y 2
+épocas, en una RTX 4060 de 8 GB con NF4 + LoRA + checkpointing la velocidad esperada está entre 300 y
+800 tokens/s (un modelo de 4B efectivos recalcula las activaciones y descuantiza NF4 en cada paso):
+entre 8 y 23 horas de entrenamiento, más la descarga de 16 GB. La sonda inicial imprime la cifra real
+y la ETA antes de empezar; cada paso vuelve a imprimirla con el ritmo medido. Una ronda de `rechazo`
+es generación, no entrenamiento: con 1500 problemas × 4 muestras y respuestas de 400 a 1500 tokens
+son varias horas más; por eso la primera ronda se recomienda con `--limite 300`.
 
-## 9. Estado al cerrar la sesión de 2026-12-12
+## 9. Bucle de verificación y razonamiento nativo (añadido 2026-12-13)
 
-Hecho y verificado en CPU: motor completo (`motor/`), 142 tests, autotest de extremo a extremo,
+Más filas escritas ya no mueven la aguja: el límite de un modelo de 4B afinado con SFT es que solo
+imita soluciones ajenas. Lo que sí mueve el razonamiento complejo, según la literatura de 2024-2025
+(STaR, ReST-EM, el ajuste por muestreo de rechazo de los informes de Llama 3 y Qwen2.5-Math), es
+entrenar al modelo con **sus propias soluciones verificadas**: generar varias por problema, comprobar
+cada una con un verificador exacto y quedarse con las correctas. Es lo máximo que cabe en 8 GB sin RL
+con gradientes de política. Piezas:
+
+- `motor/ejecutor.py` + `arnes_ejecucion.py`: ejecuta código del modelo en un proceso aparte
+  (`python -I -S`, directorio vacío, sin stdin, límites de tiempo, memoria y archivo, lista estática de
+  módulos y nombres prohibidos). No bloquea la red: es un ejecutor para un modelo propio en la propia
+  máquina, no un sandbox para código hostil.
+- `motor/verificadores.py`: respuesta final (`####` o último `\boxed{}`), equivalencia numérica y de
+  fracciones, extracción del último bloque de código.
+- `motor/generacion.py`: generación por lotes con `transformers`, varias muestras por problema, el
+  modo de pensamiento de la plantilla y la separación del canal de pensamiento de la respuesta.
+- `motor/resolver.py`: bucle de corrección (el fallo de los tests vuelve como turno del usuario) y
+  votación por mayoría sobre la respuesta canónica.
+- `motor/banco.py` + `descontaminar.py`: HumanEval, MBPP, GSM8K y MATH-500 con revisión fijada, nunca
+  entrenados; exclusión de filas de entrenamiento que compartan 8-gramas con sus enunciados.
+- `motor/rechazo.py` + `flujo.etapa_rechazo`: la ronda completa, reanudable, que escribe en
+  `08_autogenerado/` solo soluciones correctas y distintas de problemas que el modelo acierta a
+  veces (tasa entre 0 y 1): los que nunca acierta no aportan nada; los que siempre acierta ya los
+  sabe (`incluir_dominados = false`).
+- Razonamiento nativo: la plantilla del modelo tiene un modo de pensamiento (`<|think|>` en el
+  sistema; canal `<|channel>thought … <channel|>` antes de la respuesta). El campo `reasoning` de una
+  fila entra por ese canal, con máscara de pérdida incluida, y `--pensar` lo activa en `charlar`,
+  `banco`, `rechazo` y `resolver`. Las trazas vienen solo de datos abiertos con licencia compatible o
+  del propio modelo; aquí no se escribe ninguna.
+- Hiperparámetros: LoRA pasa de r=16 a r=32 (alpha 64, misma escala): con 12 M tokens de
+  razonamiento largo y código, r=16 limita la capacidad del adaptador más que la memoria.
+
+Decisiones tomadas y descartadas: `nvidia/Nemotron-Post-Training-Dataset-v2` (con split en español)
+está restringido en Hugging Face y queda fuera salvo que se inicie sesión; la variante `tir` de
+OpenMathReasoning (código ejecutado dentro de la solución) se deja para cuando el ejecutor se use en
+inferencia; no se limita el número de filas por familia del GRPO generado (son el 14 % de los tokens);
+los bancos externos son MIT y CC-BY-4.0 y no se mezclan jamás con el entrenamiento.
+
+Orden recomendado en la máquina con GPU: `python iniciar.py` (entrena con los 20 920 ejemplos) →
+`python iniciar.py banco --base` y `banco` (medir antes/después) → `descontaminar` → `rechazo --ronda 1
+--limite 300` → borrar `salida/checkpoints/` y `salida/adaptador/` y volver a `entrenar` → `banco` de
+nuevo → `rechazo --ronda 2`.
+
+## 10. Estado al cerrar la sesión de 2026-12-13
+
+Hecho y verificado en CPU: motor completo (`motor/`, incluidos ejecutor, verificadores, generación,
+resolver, bancos, descontaminación y rechazo), 239 tests, autotest de extremo a extremo,
 `iniciar.py` probado desde cero en una copia limpia con el Python 3.14 del sistema (descarga uv
 con suma comprobada → Python 3.12 gestionado → `.venv` → dependencias con `--torch-backend auto`
 → relanzado del motor), README y configuración.
 
-Datos completos: 52 archivos fuente (50 de conversación y 2 GRPO verificables) más los 2 archivos de
-datos abiertos del bloque 07: 18 920 filas (≈10,1 M tokens), todos validados con `generar.py` con
-avisos tratados como errores. El segundo
+Datos completos: 52 archivos fuente (50 de conversación y 2 GRPO verificables) más los 4 archivos de
+datos abiertos del bloque 07: 20 920 filas (≈12,2 M tokens), todos validados con `generar.py` con
+avisos tratados como errores; 15 020 problemas preparados para el bucle de rechazo. El segundo
 GRPO (`03_razonamiento/06_grpo_ingenieria_generado`, 6000 filas) lo produce
 `_generador_ingenieria.py`: 89 familias de problemas de ingeniería cuya solución paso a paso y
 respuesta calcula código y comprueba por un segundo camino, con 45 tests propios que repiten las
@@ -180,4 +248,5 @@ planificado tema a tema en `_fuentes/06_razonamiento_aplicado/PLAN_DEL_BLOQUE.md
 `GUIA_DE_ESTILO.md` §7, pero aún no tiene fuentes.
 
 Pendiente de la primera ejecución en la máquina con GPU: la cifra real de VRAM y velocidad, la
-descarga del modelo y, si se activa, el GGUF.
+descarga del modelo, la exactitud en los bancos externos antes y después, la primera ronda de
+rechazo (y con ella el primer contenido de `08_autogenerado/`) y, si se activa, el GGUF.

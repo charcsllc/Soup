@@ -35,7 +35,39 @@ def construir_analizador() -> argparse.ArgumentParser:
     charlar = ordenes.add_parser("charlar", help="chat por consola con el modelo fusionado (o base + adaptador)")
     charlar.add_argument("--base", action="store_true", help="usar el modelo base sin adaptador")
     charlar.add_argument("--max-nuevos", type=int, default=1024)
+    charlar.add_argument("--pensar", action="store_true", help="activar el modo de razonamiento nativo del modelo")
+    banco = ordenes.add_parser(
+        "banco", help="bancos externos (HumanEval, MBPP, GSM8K, MATH-500) corregidos ejecutando tests o comparando"
+    )
+    _opciones_de_pesos(banco)
+    banco.add_argument("--bancos", default="humaneval,mbpp,gsm8k,math500", help="lista separada por comas")
+    banco.add_argument("--limite", type=int, default=None, help="problemas por banco (por defecto todos)")
+    banco.add_argument("--intentos", type=int, default=1, help="correcciones con los tests en código (1 = sin bucle)")
+    banco.add_argument("--muestras", type=int, default=1, help="votos por problema de matemáticas (1 = sin votación)")
+    banco.add_argument("--etiqueta", default=None, help="nombre del informe: salida/banco_<etiqueta>.json")
+    ordenes.add_parser(
+        "descontaminar", help="busca filas de entrenamiento que compartan 8-gramas con los bancos y las excluye"
+    )
+    rechazo = ordenes.add_parser(
+        "rechazo", help="bucle de rechazo: muestrea soluciones, verifica y guarda las correctas en 08_autogenerado/"
+    )
+    _opciones_de_pesos(rechazo)
+    rechazo.add_argument("--ronda", type=int, required=True, help="número de ronda (nombra los archivos de salida)")
+    rechazo.add_argument("--muestras", type=int, default=None, help="soluciones por problema ([rechazo].muestras)")
+    rechazo.add_argument("--limite", type=int, default=None, help="problemas a muestrear ([rechazo].limite_problemas)")
+    resolver = ordenes.add_parser("resolver", help="resuelve un enunciado con tests ejecutados o votación por mayoría")
+    _opciones_de_pesos(resolver)
+    resolver.add_argument("enunciado", help="texto del problema (o @ruta para leerlo de un archivo)")
+    resolver.add_argument("--tests", type=Path, default=None, help="archivo con un `assert` por línea: modo código")
+    resolver.add_argument("--muestras", type=int, default=5, help="votos en modo matemáticas")
+    resolver.add_argument("--intentos", type=int, default=None, help="reintentos en modo código")
     return analizador
+
+
+def _opciones_de_pesos(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--base", action="store_true", help="usar el modelo base sin adaptador")
+    subparser.add_argument("--adaptador", type=Path, default=None, help="carpeta del adaptador (por defecto el mejor)")
+    subparser.add_argument("--pensar", action="store_true", help="activar el modo de razonamiento nativo del modelo")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -71,7 +103,45 @@ def main(argv: list[str] | None = None) -> int:
         elif argumentos.orden == "gguf":
             flujo.etapa_gguf(cfg, registro)
         elif argumentos.orden == "charlar":
-            _charlar(cfg, argumentos.base, argumentos.max_nuevos)
+            _charlar(cfg, argumentos.base, argumentos.max_nuevos, argumentos.pensar)
+        elif argumentos.orden == "banco":
+            flujo.etapa_banco(
+                cfg,
+                registro,
+                bancos=tuple(b.strip() for b in argumentos.bancos.split(",") if b.strip()),
+                limite=argumentos.limite,
+                intentos=argumentos.intentos,
+                muestras=argumentos.muestras,
+                usar_base=argumentos.base,
+                adaptador=argumentos.adaptador,
+                pensar=argumentos.pensar,
+                etiqueta=argumentos.etiqueta,
+            )
+        elif argumentos.orden == "descontaminar":
+            flujo.descontaminar_datos(cfg, registro)
+        elif argumentos.orden == "rechazo":
+            flujo.etapa_rechazo(
+                cfg,
+                registro,
+                ronda=argumentos.ronda,
+                muestras=argumentos.muestras,
+                limite=argumentos.limite,
+                usar_base=argumentos.base,
+                adaptador=argumentos.adaptador,
+                pensar=argumentos.pensar,
+            )
+        elif argumentos.orden == "resolver":
+            flujo.resolver_en_consola(
+                cfg,
+                registro,
+                enunciado=argumentos.enunciado,
+                tests=argumentos.tests,
+                muestras=argumentos.muestras,
+                intentos=argumentos.intentos,
+                usar_base=argumentos.base,
+                adaptador=argumentos.adaptador,
+                pensar=argumentos.pensar,
+            )
     except KeyboardInterrupt:
         registro.decir("interrumpido; vuelve a ejecutar el mismo comando para continuar donde se quedó")
         return 130
@@ -81,19 +151,13 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _charlar(cfg, usar_base: bool, max_nuevos: int) -> None:
+def _charlar(cfg, usar_base: bool, max_nuevos: int, pensar: bool) -> None:
     from . import flujo
-    from .charlar import bucle, carpeta_de_pesos
-    from .modelo import cargar_con_adaptador, cargar_modelo, cargar_tokenizador
+    from .charlar import bucle
 
-    pesos = cfg.modelo.carpeta if usar_base else carpeta_de_pesos(cfg.carpeta_fusionado, cfg.modelo.carpeta)
-    tokenizador = cargar_tokenizador(pesos)
-    if usar_base or pesos == cfg.carpeta_fusionado:
-        modelo = cargar_modelo(pesos, cfg.modelo, None)
-    else:
-        modelo = cargar_con_adaptador(pesos, cfg.modelo, flujo.mejor_adaptador(cfg))
-    print(f"pesos: {pesos} · {modelo.colocacion.describir()}")
-    bucle(modelo, tokenizador, max_nuevos)
+    modelo, tokenizador, descripcion = flujo.cargar_para_generar(cfg, usar_base, None)
+    print(f"pesos: {descripcion} · {modelo.colocacion.describir()}")
+    bucle(modelo, tokenizador, max_nuevos, pensar=pensar)
 
 
 if __name__ == "__main__":

@@ -40,8 +40,10 @@ estructura de respuesta y disciplina de verificación.
   español, o viceversa.
 - Código: identificadores en inglés (práctica profesional), comentarios y docstrings en el
   idioma de la conversación. Mensajes de error reales se citan tal cual (en inglés).
-- Excepción: el bloque `07_datos_abiertos` (muestras de datasets públicos, §7) va íntegramente
-  en inglés; el reparto 85-90 % español se mide sobre los bloques escritos en el repositorio.
+- Excepción: el bloque `07_datos_abiertos` (muestras de datasets públicos, §7) va en inglés salvo
+  los ejercicios de depuración del archivo 03 (85 % en español, 15 % en inglés); `08_autogenerado`
+  hereda el idioma de cada problema. El reparto 85-90 % español se mide sobre los bloques escritos
+  en el repositorio.
 
 ## 4. Voz del asistente
 
@@ -80,6 +82,15 @@ con una comprobación explícita (un test, un caso pequeño, una cota, un segund
 **No se usan bloques `<think>…</think>` en ninguna fila.** El validador rechaza cualquier
 fila que los contenga. Todo el razonamiento que valga la pena está en la propia respuesta,
 redactado para el lector, no como monólogo interno.
+
+La única forma admitida de razonamiento oculto es el **campo `reasoning`** de una fila (en una
+fila alpaca, junto a `output`; en una conversación, solo en el último mensaje del asistente). El
+motor lo tokeniza con el modo de pensamiento de la plantilla del modelo, en su canal nativo, y lo
+entrena junto con la respuesta. Nunca se escribe a mano: solo lo llevan datos abiertos cuyas trazas
+vienen con licencia compatible (archivo 04 del bloque 07) y las soluciones del propio modelo que
+`python -m motor rechazo --pensar` verifica. Dentro de `reasoning` rigen las mismas prohibiciones:
+sin `<think>`, sin tokens de control. El validador rechaza el campo vacío, en un mensaje que no sea el
+último del asistente o con esas etiquetas.
 
 Tampoco se escriben los **tokens de control de la plantilla de chat** del modelo (`<bos>`,
 `<eos>`, `<|turn>`, `<turn|>`, `<|think|>`, `<|channel>`…): dentro de un mensaje el tokenizador
@@ -209,10 +220,26 @@ con respuesta numérica o fraccionaria; se conserva solo la solución final visi
 debe coincidir con la respuesta esperada, más la línea `#### <respuesta>` (las 10 últimas filas tienen
 respuesta entera y se evalúan). `02` programación (`nvidia/OpenCodeInstruct`, 7000 filas):
 problemas en Python cuya solución superó el 100 % de sus tests unitarios (al menos 3) con la nota
-máxima de corrección lógica del juez, como conversaciones de dos turnos. Todo en inglés, sin bloques
-de pensamiento, sin tokens de control. Se amplía subiendo los objetivos del script o añadiendo
-fragmentos; las fuentes, revisiones, filtros y descartes quedan en `manifiesto.json` y la atribución
-en `ATRIBUCION.md`.
+máxima de corrección lógica del juez, como conversaciones de dos turnos. `03` reparación
+(`_reparaciones.py` sobre `nvidia/OpenCodeInstruct`, 1500 filas): el usuario trae una solución con una
+mutación mecánica de un token, sus tests y el fallo real al ejecutarlos; el asistente señala la línea
+y el cambio exacto y devuelve el código original, que pasa los tests (verificado ejecutándolos; 15 %
+en inglés). `04` GRPO de matemáticas razonadas (`nvidia/OpenMathReasoning`, 500 filas, hasta 2000
+tokens): problemas distintos de los del `01` que conservan el bloque de pensamiento de la solución en
+el campo `reasoning` (§5). Sin bloques `<think>` inline ni tokens de control en ningún archivo. Se
+amplía subiendo los objetivos de los scripts o añadiendo fragmentos; las fuentes, revisiones, filtros
+y descartes quedan en `manifiesto.json` y la atribución en `ATRIBUCION.md`.
+
+**08_autogenerado**: tampoco se escribe a mano. Lo llena `python -m motor rechazo --ronda N`: el
+modelo que se está entrenando genera varias soluciones por problema de
+`_fuentes/08_autogenerado/problemas/` (bancos preparados por `_preparar_problemas.py` a partir de
+OpenMathReasoning, AceReason-Math, OpenCodeInstruct y los GRPO propios, sin las filas de evaluación),
+se verifica cada una ejecutando sus tests o comparando la respuesta final, y se conservan hasta dos
+soluciones correctas y distintas por problema «aprendible» (acertado a veces, no siempre ni nunca).
+Las filas salen en el formato de su tipo (alpaca con `####` para matemáticas, conversación para
+código) y pasan el mismo validador; con `--pensar` llevan `reasoning`. Los bancos externos de
+evaluación (HumanEval, MBPP, GSM8K, MATH-500) nunca entran aquí ni en ningún otro bloque:
+`descontaminar` excluye del entrenamiento cualquier fila que comparta 8-gramas con ellos.
 
 ## 8. Lista de comprobación antes de dar un archivo por terminado
 

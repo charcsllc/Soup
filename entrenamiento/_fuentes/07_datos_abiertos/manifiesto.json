@@ -11,6 +11,8 @@
         "data/cot-00099-of-00144.parquet"
       ],
       "salida": "07_datos_abiertos/01_grpo_matematicas_openmathreasoning.jsonl",
+      "max_tokens_fila": 1400,
+      "con_razonamiento": false,
       "candidatas": 9268,
       "descartes": {
         "sin respuesta extraída": 17997,
@@ -35,6 +37,8 @@
         "data/train-00037-of-00050.parquet"
       ],
       "salida": "07_datos_abiertos/02_programacion_opencodeinstruct.jsonl",
+      "max_tokens_fila": 1400,
+      "con_razonamiento": false,
       "candidatas": 73388,
       "descartes": {
         "algún test falló": 113095,
@@ -49,6 +53,59 @@
       "tokens": 3314529,
       "tokens_mediana": 432,
       "tokens_max": 1395
+    },
+    "mates_razonadas": {
+      "repo": "nvidia/OpenMathReasoning",
+      "revision": "d3d08664755704f422af97d43a7ff0ded4bd95df",
+      "licencia": "CC-BY-4.0",
+      "archivos": [
+        "data/cot-00012-of-00144.parquet",
+        "data/cot-00099-of-00144.parquet"
+      ],
+      "salida": "07_datos_abiertos/04_grpo_matematicas_razonadas_openmathreasoning.jsonl",
+      "max_tokens_fila": 2000,
+      "con_razonamiento": true,
+      "candidatas": 505,
+      "descartes": {
+        "sin respuesta extraída": 17997,
+        "respuesta no numérica": 14199,
+        "más de 2000 tokens": 5946,
+        "ya usada en otra fuente": 5168,
+        "boxed distinto de la respuesta esperada": 503,
+        "enunciado vacío o con figura": 81,
+        "duplicada": 60
+      },
+      "quitadas_por_el_validador": 0,
+      "filas": 500,
+      "tokens": 725250,
+      "tokens_mediana": 1494,
+      "tokens_max": 2000
+    },
+    "reparaciones": {
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "licencia": "CC-BY-4.0",
+      "archivos": [
+        "data/train-00003-of-00050.parquet",
+        "data/train-00037-of-00050.parquet"
+      ],
+      "salida": "07_datos_abiertos/03_reparacion_opencodeinstruct.jsonl",
+      "max_tokens_fila": 1400,
+      "candidatas": 73619,
+      "examinadas": 2432,
+      "descartes": {
+        "ninguna mutación hizo fallar los tests": 286,
+        "más de 1400 tokens": 259,
+        "sin mutaciones posibles": 250,
+        "módulos prohibidos por el ejecutor": 91,
+        "el original no pasa sus tests aquí": 36
+      },
+      "quitadas_por_el_validador": 0,
+      "filas": 1500,
+      "tokens": 1415184,
+      "tokens_mediana": 929,
+      "tokens_max": 1399,
+      "fraccion_ingles": 0.15
     }
   }
 }

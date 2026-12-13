@@ -87,6 +87,20 @@ def test_repartir_recorta_la_validacion_y_devuelve_las_sobrantes_al_entrenamient
     assert preguntas(otra_vez.validacion) == preguntas(con_tope.validacion)
 
 
+def test_excluir_filas_quita_las_senaladas_por_origen_e_indice(tmp_path: Path):
+    from motor.datos import excluir_filas
+
+    _escribir(tmp_path / "01_a" / "x.jsonl", [_chat(i) for i in range(5)])
+    _escribir(tmp_path / "02_b" / "y.jsonl", [_chat(10 + i) for i in range(2)])
+    archivos = leer_carpetas(tmp_path, ["01_a", "02_b"], 0)
+    limpios = excluir_filas(
+        archivos, tmp_path, {("01_a/x.jsonl", 1), ("01_a/x.jsonl", 3), ("02_b/y.jsonl", 0), ("02_b/y.jsonl", 1)}
+    )
+    assert [(r.name, len(f)) for r, f in limpios] == [("x.jsonl", 3)]
+    assert [f["messages"][0]["content"] for f in limpios[0][1]] == ["pregunta 0", "pregunta 2", "pregunta 4"]
+    assert excluir_filas(archivos, tmp_path, set()) is archivos
+
+
 def test_sin_jsonl_falla(tmp_path: Path):
     with pytest.raises(ValueError, match="ningún JSONL"):
         leer_carpetas(tmp_path, ["01_a"], 0)
@@ -106,6 +120,41 @@ def test_ajustar_longitud():
     truncado = ajustar_longitud(ejemplo, 4, "truncar")
     assert truncado is not None and truncado.input_ids == (1, 2, 3, 4) and truncado.tokens_asistente == 1
     assert ajustar_longitud(ejemplo, 3, "truncar") is None  # se quedaría sin tokens de asistente
+
+
+def test_ajustar_longitud_nunca_corta_dentro_del_canal_de_pensamiento():
+    # ids: usuario(1,2) · <|channel>=100 · pensamiento(7,8,9) · <channel|>=101 · respuesta(5) · <turn|>=106
+    ids = (1, 2, 100, 7, 8, 9, 101, 5, 106)
+    etiquetas = (IGNORAR, IGNORAR) + ids[2:]
+    ejemplo = Ejemplo(ids, etiquetas, "r")
+    assert ajustar_longitud(ejemplo, 5, "truncar") is None  # cortaría con el canal abierto
+    recortado = ajustar_longitud(ejemplo, 8, "truncar")
+    assert recortado is not None and recortado.input_ids[-1] == 5  # canal cerrado: se trunca como siempre
+
+
+def test_alpaca_con_razonamiento_lo_lleva_al_turno_del_asistente():
+    con = alpaca_a_mensajes({"instruction": "p", "input": "", "output": "#### 1", "reasoning": "pienso"})
+    sin = alpaca_a_mensajes({"instruction": "p", "input": "", "output": "#### 1"})
+    assert con[1]["reasoning"] == "pienso" and "reasoning" not in sin[1]
+
+
+def test_tokenizar_con_razonamiento_activa_el_modo_de_pensamiento_y_lo_etiqueta(tokenizador):
+    fila = Fila(
+        (
+            {"role": "user", "content": "¿Cuánto es 2 + 2?"},
+            {"role": "assistant", "content": "Son 4.", "reasoning": "Sumo dos y dos y obtengo cuatro."},
+        ),
+        "r",
+    )
+    ejemplo = tokenizar(tokenizador, fila)
+    assert 98 in ejemplo.input_ids  # <|think|> en el turno de sistema que añade la plantilla
+    etiquetados = [ejemplo.etiquetas[i] for i in range(len(ejemplo.etiquetas)) if ejemplo.etiquetas[i] != IGNORAR]
+    assert etiquetados[0] == 100 and 101 in etiquetados and etiquetados[-1] == 106
+    texto = tokenizador.decode(etiquetados)
+    assert texto.startswith("<|channel>thought\nSumo dos y dos") and texto.endswith("<channel|>Son 4.<turn|>")
+    fila_sin = Fila((fila.mensajes[0], {"role": "assistant", "content": "Son 4."}), "s")
+    sin_razonamiento = tokenizar(tokenizador, fila_sin)
+    assert 98 not in sin_razonamiento.input_ids and 100 not in sin_razonamiento.input_ids
 
 
 def test_tokenizar_marca_solo_al_asistente_y_su_cierre(tokenizador):

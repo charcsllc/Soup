@@ -167,10 +167,30 @@ def etapa_validar_datos(cfg: Configuracion, registro: Registro) -> None:
     marcar(cfg, "validar_datos", ok=True)
 
 
-def _particion(cfg: Configuracion):
-    from .datos import leer_carpetas, repartir
+def ruta_contaminacion(cfg: Configuracion) -> Path:
+    return cfg.salida / "contaminacion.json"
+
+
+def filas_contaminadas(cfg: Configuracion) -> set[tuple[str, int]]:
+    """Las filas que `descontaminar` dejó anotadas; vacío si nunca se ejecutó."""
+    ruta = ruta_contaminacion(cfg)
+    if not ruta.is_file():
+        return set()
+    datos = json.loads(ruta.read_text(encoding="utf-8"))
+    return {(c["origen"], int(c["indice"])) for c in datos.get("contaminaciones", [])}
+
+
+def _particion(cfg: Configuracion, registro: Registro | None = None):
+    from .datos import excluir_filas, leer_carpetas, repartir
 
     archivos = leer_carpetas(cfg.raiz, cfg.datos.carpetas, cfg.datos.filas_grpo_evaluacion)
+    excluidas = filas_contaminadas(cfg)
+    if excluidas:
+        archivos = excluir_filas(archivos, cfg.raiz, excluidas)
+        if registro is not None:
+            registro.decir(
+                f"{len(excluidas)} filas excluidas por coincidir con los bancos ({ruta_contaminacion(cfg)})", "datos"
+            )
     return repartir(
         archivos,
         cfg.raiz,
@@ -195,7 +215,7 @@ def etapa_entrenar(cfg: Configuracion, registro: Registro) -> None:
         )
         return
     tokenizador = cargar_tokenizador(cfg.modelo.carpeta)
-    particion = _particion(cfg)
+    particion = _particion(cfg, registro)
     registro.decir(
         f"{len(particion.entrenamiento)} filas de entrenamiento · {len(particion.validacion)} de validación · "
         f"{len(particion.evaluacion_verificable)} verificables reservadas",
@@ -305,6 +325,237 @@ def etapa_gguf(cfg: Configuracion, registro: Registro) -> None:
     exportar(cfg.carpeta_fusionado, destino, cfg.raiz / "llama.cpp", cfg.gguf.etiqueta_llama_cpp, cfg.gguf.tipo)
     registro.decir(f"GGUF escrito en {destino}", "gguf")
     marcar(cfg, "gguf", ok=True)
+
+
+def cargar_para_generar(cfg: Configuracion, usar_base: bool, adaptador: Path | None) -> tuple[Any, Any, str]:
+    """Modelo y tokenizador para generar: base, base + adaptador (el dado o el mejor) o el fusionado si existe."""
+    from .charlar import carpeta_de_pesos
+    from .modelo import cargar_con_adaptador, cargar_modelo, cargar_tokenizador
+
+    if usar_base:
+        return cargar_modelo(cfg.modelo.carpeta, cfg.modelo, None), cargar_tokenizador(cfg.modelo.carpeta), "base"
+    if adaptador is None and carpeta_de_pesos(cfg.carpeta_fusionado, cfg.modelo.carpeta) == cfg.carpeta_fusionado:
+        tokenizador = cargar_tokenizador(cfg.carpeta_fusionado)
+        return cargar_modelo(cfg.carpeta_fusionado, cfg.modelo, None), tokenizador, "fusionado"
+    adaptador = adaptador or mejor_adaptador(cfg)
+    if not (adaptador / "adapter_config.json").is_file():
+        raise FileNotFoundError(f"no hay adaptador en {adaptador}; entrena primero o usa --base")
+    modelo = cargar_con_adaptador(cfg.modelo.carpeta, cfg.modelo, adaptador)
+    return modelo, cargar_tokenizador(cfg.modelo.carpeta), f"base + {adaptador.name}"
+
+
+def _generador(cfg: Configuracion, modelo: Any, tokenizador: Any, pensar: bool):
+    from .generacion import GeneradorHF, ParametrosGeneracion
+
+    g = cfg.generacion
+    parametros = ParametrosGeneracion(g.max_nuevos, g.temperatura, g.top_p, g.lote, pensar or g.pensar)
+    return GeneradorHF(modelo, tokenizador, parametros)
+
+
+def _ejecucion_con_limite(cfg: Configuracion):
+    from .ejecutor import ejecutar
+
+    def ejecutar_tests(codigo: str, tests: Sequence[str]):
+        return ejecutar(codigo, tests, tiempo_maximo=cfg.generacion.tiempo_maximo_tests)
+
+    return ejecutar_tests
+
+
+def etapa_banco(
+    cfg: Configuracion,
+    registro: Registro,
+    bancos: Sequence[str],
+    limite: int | None,
+    intentos: int,
+    muestras: int,
+    usar_base: bool,
+    adaptador: Path | None,
+    pensar: bool,
+    etiqueta: str | None,
+) -> None:
+    """Mide el modelo en bancos externos y guarda el informe en salida/banco_<etiqueta>.json."""
+    from .banco import cargar_banco, evaluar_problemas
+
+    problemas = []
+    for nombre in bancos:
+        cargados = cargar_banco(nombre, cfg.carpeta_bancos, limite)
+        registro.decir(f"{nombre}: {len(cargados)} problemas", "banco")
+        problemas += cargados
+    modelo, tokenizador, descripcion = cargar_para_generar(cfg, usar_base, adaptador)
+    registro.decir(
+        f"pesos: {descripcion} · {modelo.colocacion.describir()} · intentos {intentos} · muestras {muestras}", "banco"
+    )
+    generador = _generador(cfg, modelo, tokenizador, pensar)
+    resultado = evaluar_problemas(problemas, generador, intentos, muestras, _ejecucion_con_limite(cfg))
+    etiqueta = etiqueta or descripcion.replace(" ", "").replace("+", "_")
+    ruta = cfg.salida / f"banco_{etiqueta}.json"
+    resultado.guardar(ruta, pesos=descripcion, intentos=intentos, muestras=muestras, pensar=pensar, bancos=list(bancos))
+    registro.decir(f"{resultado.describir()} → {ruta}", "banco")
+    registro.anotar(evento="banco", pesos=descripcion, aciertos=resultado.aciertos, total=resultado.total)
+
+
+def descontaminar_datos(cfg: Configuracion, registro: Registro) -> int:
+    """Anota en salida/contaminacion.json las filas que comparten 8-gramas con los bancos; entrenar las excluye."""
+    from .banco import BANCOS, cargar_banco
+    from .datos import leer_carpetas
+    from .descontaminar import contaminaciones
+
+    problemas = []
+    for nombre in BANCOS:
+        problemas += [(p.banco, p.id, p.enunciado) for p in cargar_banco(nombre, cfg.carpeta_bancos)]
+    archivos = leer_carpetas(cfg.raiz, cfg.datos.carpetas, cfg.datos.filas_grpo_evaluacion)
+    relativos = [(ruta.relative_to(cfg.raiz).as_posix(), filas) for ruta, filas in archivos]
+    encontradas = contaminaciones(relativos, problemas)
+    ruta = ruta_contaminacion(cfg)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    ruta.write_text(
+        json.dumps(
+            {"bancos": sorted(BANCOS), "contaminaciones": [c.__dict__ for c in encontradas]},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    por_archivo: dict[str, int] = {}
+    for c in encontradas:
+        por_archivo[c.origen] = por_archivo.get(c.origen, 0) + 1
+    for origen, n in sorted(por_archivo.items()):
+        registro.decir(f"{origen}: {n} fila(s) coinciden con los bancos", "descontaminar")
+    registro.decir(f"{len(encontradas)} filas anotadas en {ruta}; el entrenamiento las excluirá", "descontaminar")
+    return len(encontradas)
+
+
+def etapa_rechazo(
+    cfg: Configuracion,
+    registro: Registro,
+    ronda: int,
+    muestras: int | None,
+    limite: int | None,
+    usar_base: bool,
+    adaptador: Path | None,
+    pensar: bool,
+) -> None:
+    """Una ronda del bucle de rechazo: muestrea, verifica y escribe los JSONL de 08_autogenerado/. Reanudable."""
+    from .rechazo import (
+        leer_problemas,
+        leer_registros,
+        muestrear,
+        nombre_de_salida,
+        seleccionar,
+    )
+
+    muestras = muestras or cfg.rechazo.muestras
+    limite = limite or cfg.rechazo.limite_problemas
+    problemas = leer_problemas(cfg.carpeta_problemas)
+    import random
+
+    random.Random(f"{cfg.datos.semilla}:rechazo:{ronda}").shuffle(problemas)
+    problemas = problemas[:limite]
+    carpeta = cfg.salida / "rechazo" / f"ronda_{ronda}"
+    carpeta.mkdir(parents=True, exist_ok=True)
+    ruta_muestras = carpeta / "muestras.jsonl"
+    hechos = leer_registros(ruta_muestras)
+    ids_hechos = {r.id for r in hechos}
+    pendientes = [p for p in problemas if p.id not in ids_hechos]
+    registro.decir(
+        f"ronda {ronda}: {len(problemas)} problemas · {len(hechos)} ya muestreados · {len(pendientes)} pendientes · "
+        f"{muestras} muestras por problema",
+        "rechazo",
+    )
+    if pendientes:
+        modelo, tokenizador, descripcion = cargar_para_generar(cfg, usar_base, adaptador)
+        registro.decir(f"pesos: {descripcion} · {modelo.colocacion.describir()}", "rechazo")
+        generador = _generador(cfg, modelo, tokenizador, pensar)
+        contador = {"n": len(hechos), "correctas": sum(sum(m.correcta for m in r.muestras) for r in hechos)}
+
+        def anotar(r) -> None:
+            with open(ruta_muestras, "a", encoding="utf-8") as archivo:
+                archivo.write(json.dumps(r.a_dict(), ensure_ascii=False) + "\n")
+            contador["n"] += 1
+            contador["correctas"] += sum(m.correcta for m in r.muestras)
+            if contador["n"] % 10 == 0:
+                registro.decir(
+                    f"{contador['n']}/{len(problemas)} problemas · {contador['correctas']} muestras correctas",
+                    "rechazo",
+                )
+
+        muestrear(pendientes, generador, muestras, anotar, _ejecucion_con_limite(cfg), lote=cfg.generacion.lote * 4)
+    registros = leer_registros(ruta_muestras)
+    generar = _cargar_generar(cfg.raiz)
+    seleccion = seleccionar(
+        registros, cfg.rechazo.max_por_problema, generar.validar_filas, cfg.rechazo.incluir_dominados
+    )
+    cfg.carpeta_autogenerado.mkdir(parents=True, exist_ok=True)
+    escritos = {}
+    for tipo, filas in seleccion.filas.items():
+        minimo = 30 if tipo == "matematicas" else 20
+        destino = cfg.carpeta_autogenerado / nombre_de_salida(tipo, ronda)
+        if len(filas) < minimo:
+            registro.decir(
+                f"{tipo}: solo {len(filas)} filas (mínimo {minimo}); no se escribe {destino.name}", "rechazo"
+            )
+            continue
+        generar.escribir_jsonl(filas, destino)
+        escritos[tipo] = {"archivo": destino.relative_to(cfg.raiz).as_posix(), "filas": len(filas)}
+        registro.decir(f"{len(filas)} filas → {destino}", "rechazo")
+    (carpeta / "estadisticas.json").write_text(
+        json.dumps(
+            {
+                "ronda": ronda,
+                "muestras_por_problema": muestras,
+                "problemas": seleccion.problemas_totales,
+                "aprendibles": seleccion.aprendibles,
+                "dominados": seleccion.dominados,
+                "sin_resolver": seleccion.sin_resolver,
+                "quitadas_por_el_validador": seleccion.quitadas_por_el_validador,
+                "tasa_media": sum(r.tasa for r in registros) / max(1, len(registros)),
+                "escritos": escritos,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    registro.decir(seleccion.describir(), "rechazo")
+    registro.decir(
+        "siguiente paso: borra salida/adaptador/ y salida/checkpoints/ y vuelve a entrenar con los datos nuevos",
+        "rechazo",
+    )
+    marcar(cfg, f"rechazo_{ronda}", ok=True, **escritos)
+
+
+def resolver_en_consola(
+    cfg: Configuracion,
+    registro: Registro,
+    enunciado: str,
+    tests: Path | None,
+    muestras: int,
+    intentos: int | None,
+    usar_base: bool,
+    adaptador: Path | None,
+    pensar: bool,
+) -> None:
+    """Resuelve un problema desde la línea de órdenes con el bucle de tests o la votación."""
+    from .generacion import mensajes_codigo, mensajes_matematicas
+    from .resolver import TareaCodigo, resolver_codigo, resolver_matematicas
+
+    if enunciado.startswith("@"):
+        enunciado = Path(enunciado[1:]).read_text(encoding="utf-8")
+    modelo, tokenizador, descripcion = cargar_para_generar(cfg, usar_base, adaptador)
+    registro.decir(f"pesos: {descripcion} · {modelo.colocacion.describir()}", "resolver")
+    generador = _generador(cfg, modelo, tokenizador, pensar)
+    if tests is not None:
+        asertos = [linea for linea in tests.read_text(encoding="utf-8").splitlines() if linea.strip()]
+        tarea = TareaCodigo(mensajes_codigo(enunciado), tuple(asertos))
+        (resolucion,) = resolver_codigo(
+            generador, [tarea], intentos or cfg.generacion.intentos_reparacion, _ejecucion_con_limite(cfg)
+        )
+    else:
+        (resolucion,) = resolver_matematicas(generador, [mensajes_matematicas(enunciado)], muestras)
+    if resolucion.razonamiento:
+        print(f"--- razonamiento ---\n{resolucion.razonamiento}\n")
+    print(f"--- respuesta ({'correcta' if resolucion.correcto else 'sin verificar'}; {resolucion.detalle}) ---")
+    print(resolucion.respuesta)
 
 
 def ejecutar_todo(cfg: Configuracion, registro: Registro, saltar: Sequence[str] = ()) -> None:

@@ -19,6 +19,10 @@ Reglas que se comprueban (y que hacen fallar la generación):
     termina en assistant; contenidos no vacíos.
   - Sin bloques <think>...</think> en ningún mensaje: el razonamiento va visible en la
     respuesta (ver GUIA_DE_ESTILO.md §5).
+  - Razonamiento nativo opcional: el ÚLTIMO mensaje assistant (o la fila alpaca) puede llevar
+    un campo "reasoning" (texto no vacío) que la plantilla del modelo renderiza como canal de
+    pensamiento. En cualquier otro turno la plantilla lo descartaría, así que se rechaza. Dentro
+    rigen las mismas prohibiciones (sin <think>, sin tokens de control, sin relleno).
   - Sin tokens de control de la plantilla de chat del modelo (<bos>, <|turn>, <turn|>,
     <|think|>...): el tokenizador los convertiría en tokens especiales en mitad del texto y
     el modelo aprendería a cortar la respuesta ahí.
@@ -84,6 +88,22 @@ def _validar_tokens_de_control(texto: str, numero: int) -> list[str]:
     ]
 
 
+def _validar_razonamiento(razonamiento: object, es_ultimo: bool, numero: int, donde: str) -> list[str]:
+    """El campo `reasoning` solo vale en el último turno del asistente y con texto limpio."""
+    if razonamiento is None:
+        return []
+    if not _es_str_no_vacio(razonamiento):
+        return [f"fila {numero}: {donde} tiene un 'reasoning' vacío o que no es texto"]
+    if not es_ultimo:
+        return [
+            f"fila {numero}: {donde} lleva 'reasoning' sin ser el último turno; la plantilla de chat solo "
+            "renderiza el razonamiento del último turno del asistente"
+        ]
+    if RE_THINK_OPEN.search(razonamiento) or RE_THINK_CLOSE.search(razonamiento):
+        return [f"fila {numero}: el 'reasoning' de {donde} contiene etiquetas <think>; van implícitas en el campo"]
+    return []
+
+
 def _validar_chatml(fila: dict, numero: int) -> list[str]:
     errores: list[str] = []
     mensajes = fila.get("messages")
@@ -108,6 +128,10 @@ def _validar_chatml(fila: dict, numero: int) -> list[str]:
             contenido = ""
         if rol == "assistant":
             errores += _validar_think(contenido, pos, pos == len(mensajes) - 1, numero)
+            es_ultimo = pos == len(mensajes) - 1
+            errores += _validar_razonamiento(msg.get("reasoning"), es_ultimo, numero, f"el mensaje {pos}")
+        elif "reasoning" in msg:
+            errores.append(f"fila {numero}: el mensaje {pos} ({rol}) no puede llevar 'reasoning'")
         esperado = "assistant" if esperado == "user" else "user"
     if mensajes[-1].get("role") != "assistant":
         errores.append(f"fila {numero}: la conversación debe terminar en assistant")
@@ -118,7 +142,9 @@ def _validar_chatml(fila: dict, numero: int) -> list[str]:
             errores.append(f"fila {numero}: contiene texto prohibido {marca!r}")
     if RE_PENDIENTE.search(bruto):
         errores.append(f"fila {numero}: contiene un marcador TODO/FIXME; el código debe estar completo")
-    contenidos = "\n".join(m.get("content") or "" for m in mensajes if isinstance(m, dict))
+    contenidos = "\n".join(
+        f"{m.get('content') or ''}\n{m.get('reasoning') or ''}" for m in mensajes if isinstance(m, dict)
+    )
     errores += _validar_tokens_de_control(contenidos, numero)
     return errores
 
@@ -133,7 +159,10 @@ def _validar_alpaca(fila: dict, numero: int) -> list[str]:
     salida = fila.get("output") or ""
     if not re.search(r"^#### .*\S\s*$", salida, flags=re.M):
         errores.append(f"fila {numero}: la salida GRPO debe terminar con una línea '#### <respuesta>'")
-    errores += _validar_tokens_de_control(f"{fila.get('instruction') or ''}\n{salida}", numero)
+    errores += _validar_think(salida, 1, True, numero)
+    errores += _validar_razonamiento(fila.get("reasoning"), True, numero, "la fila alpaca")
+    razonamiento = fila.get("reasoning") if isinstance(fila.get("reasoning"), str) else ""
+    errores += _validar_tokens_de_control(f"{fila.get('instruction') or ''}\n{salida}\n{razonamiento}", numero)
     return errores
 
 
@@ -205,17 +234,23 @@ def leer_jsonl(ruta: Path) -> list[dict]:
 def _estadisticas(filas: list[dict]) -> str:
     total_chars = 0
     con_think = 0
+    con_razonamiento = 0
     multiturno = 0
     for fila in filas:
         if "messages" in fila:
             total_chars += sum(len(m.get("content", "")) for m in fila["messages"])
-            ultimo = fila["messages"][-1].get("content", "")
-            con_think += "<think>" in ultimo
+            ultimo = fila["messages"][-1]
+            con_think += "<think>" in ultimo.get("content", "")
+            con_razonamiento += bool(ultimo.get("reasoning"))
             multiturno += sum(1 for m in fila["messages"] if m.get("role") == "user") > 1
         else:
             total_chars += len(fila.get("instruction", "")) + len(fila.get("output", ""))
+            con_razonamiento += bool(fila.get("reasoning"))
     media = total_chars // max(1, len(filas))
-    return f"{len(filas)} filas · ~{media} caracteres/fila · {con_think} con <think> · {multiturno} multiturno"
+    return (
+        f"{len(filas)} filas · ~{media} caracteres/fila · {con_think} con <think> · "
+        f"{con_razonamiento} con razonamiento nativo · {multiturno} multiturno"
+    )
 
 
 def procesar_fuente(fuente: Path) -> int:

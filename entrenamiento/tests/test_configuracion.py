@@ -11,6 +11,16 @@ def test_el_toml_del_repositorio_es_valido():
     assert cfg.datos.longitudes_candidatas[0] > cfg.datos.longitudes_candidatas[-1]
     assert cfg.salida == RUTA_POR_DEFECTO.parent / "salida"
     assert cfg.carpeta_fusionado == cfg.salida / "fusionado"
+    assert "08_autogenerado" in cfg.datos.carpetas and cfg.lora.alpha == 2 * cfg.lora.r
+    assert cfg.generacion.lote >= 1 and cfg.rechazo.max_por_problema <= cfg.rechazo.muestras
+    assert cfg.carpeta_problemas == cfg.raiz / "_fuentes" / "08_autogenerado" / "problemas"
+    assert cfg.carpeta_autogenerado == cfg.raiz / "08_autogenerado"
+
+
+def test_las_secciones_de_generacion_y_rechazo_tienen_defaults_y_se_leen():
+    cfg = desde_diccionario({"generacion": {"temperatura": 0.0, "pensar": True}, "rechazo": {"muestras": 8}})
+    assert cfg.generacion.temperatura == 0.0 and cfg.generacion.pensar is True and cfg.generacion.max_nuevos == 1536
+    assert cfg.rechazo.muestras == 8 and cfg.rechazo.max_por_problema == 2
 
 
 def test_las_rutas_relativas_cuelgan_de_la_raiz(tmp_path: Path):
@@ -37,6 +47,11 @@ def test_las_rutas_absolutas_se_respetan(tmp_path: Path):
         ({"modelo": {"cuantizar_4bit": "si"}}, "cuantizar_4bit"),
         ({"modelo": {"repo_id": "sin-barra"}}, "repo_id"),
         ({"gguf": {"tipo": "q2"}}, "[gguf].tipo"),
+        ({"generacion": {"temperatura": 3.0}}, "[generacion].temperatura"),
+        ({"generacion": {"top_p": 0.0}}, "[generacion].top_p"),
+        ({"generacion": {"intentos_reparacion": 0}}, "intentos_reparacion"),
+        ({"rechazo": {"muestras": 2, "max_por_problema": 3}}, "max_por_problema"),
+        ({"rechazo": {"limite_problemas": 0}}, "limite_problemas"),
     ],
 )
 def test_valores_fuera_de_rango_fallan_con_mensaje_accionable(bruto: dict, fragmento: str):

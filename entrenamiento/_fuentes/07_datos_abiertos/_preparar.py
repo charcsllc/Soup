@@ -7,10 +7,15 @@
 - `nvidia/OpenCodeInstruct`: problemas de programación en Python cuya solución superó todos sus tests
   unitarios (`average_test_score == 1.0`, al menos 3 tests) y recibió la máxima nota de corrección lógica del
   juez. Se convierten en conversaciones usuario/asistente.
+- `nvidia/OpenMathReasoning` otra vez, como **matemáticas razonadas**: las mismas filas verificadas pero
+  conservando también el bloque de pensamiento del modelo que las resolvió, en el campo `reasoning` que la
+  plantilla de chat del modelo renderiza como canal de pensamiento nativo. Solo entran las filas que, con el
+  pensamiento, caben en 2000 tokens, y problemas distintos de los del archivo sin razonamiento.
 
 Uso, desde `entrenamiento/` y con el venv del motor (`uv pip install pyarrow` si falta):
 
     .venv/bin/python -I _fuentes/07_datos_abiertos/_preparar.py [--sin-descarga] [--mates N] [--codigo N]
+                                                                  [--razonadas N]
 
 Los parquet se descargan a `.herramientas/datos_abiertos/` (ignorado por git) fijando la revisión del dataset.
 La salida son los JSONL de `07_datos_abiertos/` más `manifiesto.json` junto a este archivo con revisiones,
@@ -28,6 +33,10 @@ import time
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parents[2]  # entrenamiento/
+sys.path.insert(0, str(RAIZ))
+from motor.verificadores import normalizar_respuesta, respuesta_sencilla, ultimo_boxed  # noqa: E402
+
+__all__ = ["normalizar_respuesta", "respuesta_sencilla", "ultimo_boxed"]
 CARPETA_SALIDA = RAIZ / "07_datos_abiertos"
 CARPETA_CACHE = RAIZ / ".herramientas" / "datos_abiertos"
 MANIFIESTO = Path(__file__).resolve().parent / "manifiesto.json"
@@ -35,21 +44,27 @@ CANDIDATOS_TOKENIZADOR = (RAIZ / "modelos" / "base", RAIZ / ".herramientas" / "t
 
 SEMILLA = 20261213
 MAX_TOKENS_FILA = 1400  # usuario + asistente; por debajo de la menor longitud candidata de la sonda (1024 + margen)
+MAX_TOKENS_FILA_RAZONADA = 2000  # con el canal de pensamiento; exige que la sonda elija al menos 2048 tokens
 MARGEN_PLANTILLA = 48  # tokens de la plantilla de chat y de la indicación verificable
 MIN_CHARS_SOLUCION = 200
+MIN_CHARS_PENSAMIENTO = 200
 MIN_CHARS_CODIGO = 120
 MIN_TESTS = 3
 FILAS_EVALUACION_ENTERAS = 10  # las últimas filas del GRPO se evalúan: se dejan respuestas enteras
 
+OPENMATHREASONING = {
+    "repo": "nvidia/OpenMathReasoning",
+    "revision": "d3d08664755704f422af97d43a7ff0ded4bd95df",
+    "licencia": "CC-BY-4.0",
+    "archivos": ("data/cot-00012-of-00144.parquet", "data/cot-00099-of-00144.parquet"),
+    "columnas": ("problem", "problem_type", "expected_answer", "generated_solution", "pass_rate_72b_tir"),
+}
 FUENTES = {
     "mates": {
-        "repo": "nvidia/OpenMathReasoning",
-        "revision": "d3d08664755704f422af97d43a7ff0ded4bd95df",
-        "licencia": "CC-BY-4.0",
-        "archivos": ("data/cot-00012-of-00144.parquet", "data/cot-00099-of-00144.parquet"),
-        "columnas": ("problem", "problem_type", "expected_answer", "generated_solution", "pass_rate_72b_tir"),
+        **OPENMATHREASONING,
         "salida": "01_grpo_matematicas_openmathreasoning.jsonl",
         "objetivo": 4500,
+        "max_tokens": MAX_TOKENS_FILA,
     },
     "codigo": {
         "repo": "nvidia/OpenCodeInstruct",
@@ -67,12 +82,16 @@ FUENTES = {
         ),
         "salida": "02_programacion_opencodeinstruct.jsonl",
         "objetivo": 7000,
+        "max_tokens": MAX_TOKENS_FILA,
+    },
+    "mates_razonadas": {
+        **OPENMATHREASONING,
+        "salida": "04_grpo_matematicas_razonadas_openmathreasoning.jsonl",
+        "objetivo": 500,  # con dos fragmentos hay ~505 candidatas de ≤ 2000 tokens ajenas al archivo 01
+        "max_tokens": MAX_TOKENS_FILA_RAZONADA,
     },
 }
 
-RE_NUMERO = re.compile(r"^-?\d+(?:\.\d+)?$")
-RE_FRACCION_LATEX = re.compile(r"^(-?)\\frac\{(\d+)\}\{(\d+)\}$")
-RE_FRACCION_SIMPLE = re.compile(r"^-?\d+/\d+$")
 RE_FIGURA = re.compile(r"(?i)\b(figure|diagram|shown below|shown in|picture|as shown)\b|\[asy\]")
 RE_THINK = re.compile(r"</?think>")
 RE_PENDIENTE = re.compile(r"\b(TODO|FIXME)\b")
@@ -80,51 +99,7 @@ BLOQUE_PYTHON = "```python"
 FIN_PENSAMIENTO = "</think>"
 
 
-# --- Utilidades puras (con tests en tests/test_datos_abiertos.py) ------------------------------------------------
-
-
-def normalizar_respuesta(texto: str) -> str:
-    """Quita delimitadores de LaTeX, espacios y adornos que no cambian el valor."""
-    limpio = texto.strip()
-    for envoltura in ("\\(", "\\)", "\\[", "\\]", "$"):
-        limpio = limpio.replace(envoltura, "")
-    limpio = limpio.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac").replace("\\,", "").replace("\\!", "")
-    limpio = limpio.replace("\\left", "").replace("\\right", "")
-    limpio = re.sub(r"\s+", "", limpio).rstrip(".")
-    if limpio.startswith("+"):
-        limpio = limpio[1:]
-    return limpio
-
-
-def respuesta_sencilla(expected_answer: str) -> str | None:
-    """Número o fracción en forma canónica (`-3`, `2.5`, `7/4`), o None si la respuesta no es de ese tipo."""
-    limpio = normalizar_respuesta(expected_answer)
-    if RE_NUMERO.match(limpio):
-        return limpio
-    fraccion = RE_FRACCION_LATEX.match(limpio)
-    if fraccion:
-        signo, numerador, denominador = fraccion.groups()
-        return f"{signo}{numerador}/{denominador}" if denominador != "0" else None
-    if RE_FRACCION_SIMPLE.match(limpio):
-        return limpio
-    return None
-
-
-def ultimo_boxed(texto: str) -> str | None:
-    """Contenido del último `\\boxed{...}` respetando llaves anidadas."""
-    inicio = texto.rfind("\\boxed{")
-    if inicio < 0:
-        return None
-    profundidad = 0
-    for posicion in range(inicio + len("\\boxed"), len(texto)):
-        caracter = texto[posicion]
-        if caracter == "{":
-            profundidad += 1
-        elif caracter == "}":
-            profundidad -= 1
-            if profundidad == 0:
-                return texto[inicio + len("\\boxed{") : posicion]
-    return None
+# --- Utilidades puras (con tests en tests/test_datos_abiertos.py; las de respuestas, en motor/verificadores.py) ---
 
 
 def solucion_visible(generated_solution: str) -> str | None:
@@ -158,6 +133,27 @@ def fila_matematica(bruta: dict) -> tuple[dict | None, str]:
     if RE_THINK.search(problema):
         return None, "etiqueta think en el enunciado"
     return {"instruction": problema, "input": "", "output": f"{solucion}\n\n#### {respuesta}"}, "ok"
+
+
+def pensamiento_de(generated_solution: str) -> str | None:
+    """El bloque de pensamiento (antes de `</think>`), limpio; None si falta, es corto o quedan etiquetas."""
+    if FIN_PENSAMIENTO not in generated_solution:
+        return None
+    pensamiento = generated_solution.split(FIN_PENSAMIENTO, 1)[0].replace("<think>", "").strip()
+    if len(pensamiento) < MIN_CHARS_PENSAMIENTO or RE_THINK.search(pensamiento):
+        return None
+    return pensamiento
+
+
+def fila_matematica_razonada(bruta: dict) -> tuple[dict | None, str]:
+    """Como `fila_matematica`, pero conserva el pensamiento en `reasoning` (canal nativo del modelo)."""
+    fila, motivo = fila_matematica(bruta)
+    if fila is None:
+        return None, motivo
+    pensamiento = pensamiento_de(bruta.get("generated_solution") or "")
+    if pensamiento is None:
+        return None, "pensamiento corto o con etiquetas sueltas"
+    return {**fila, "reasoning": pensamiento}, "ok"
 
 
 def _json_o_nada(texto: object) -> object:
@@ -197,9 +193,12 @@ def fila_codigo(bruta: dict) -> tuple[dict | None, str]:
 
 
 def texto_de(fila: dict) -> str:
+    """Todo lo que se tokeniza de la fila, razonamiento incluido, para medir su longitud."""
     if "messages" in fila:
-        return "\n".join(m["content"] for m in fila["messages"])
-    return f"{fila['instruction']}\n{fila['output']}"
+        partes = [t for m in fila["messages"] for t in (m["content"], m.get("reasoning")) if t]
+    else:
+        partes = [t for t in (fila["instruction"], fila.get("reasoning"), fila["output"]) if t]
+    return "\n".join(partes)
 
 
 def clave_de_duplicado(fila: dict) -> str:
@@ -292,10 +291,17 @@ def filtrar_con_validador(generar, filas: list[dict], es_grpo: bool) -> tuple[li
         quitadas += len(malas)
 
 
-def preparar_fuente(nombre: str, objetivo: int, sin_descarga: bool, tokenizador, generar) -> dict:
+CONVERSORES = {"mates": fila_matematica, "codigo": fila_codigo, "mates_razonadas": fila_matematica_razonada}
+
+
+def preparar_fuente(
+    nombre: str, objetivo: int, sin_descarga: bool, tokenizador, generar, excluir: set[str] = frozenset()
+) -> tuple[dict, list[dict]]:
+    """Filtra, muestrea y escribe una fuente; devuelve la entrada del manifiesto y las filas elegidas."""
     fuente = FUENTES[nombre]
-    convertir = fila_matematica if nombre == "mates" else fila_codigo
+    convertir = CONVERSORES[nombre]
     es_grpo = "grpo" in fuente["salida"]
+    max_tokens = fuente["max_tokens"]
     motivos: collections.Counter = collections.Counter()
     candidatas: list[dict] = []
     vistas: set[str] = set()
@@ -306,11 +312,14 @@ def preparar_fuente(nombre: str, objetivo: int, sin_descarga: bool, tokenizador,
                 motivos[motivo] += 1
                 continue
             clave = clave_de_duplicado(fila)
+            if clave in excluir:
+                motivos["ya usada en otra fuente"] += 1
+                continue
             if clave in vistas:
                 motivos["duplicada"] += 1
                 continue
-            if contar_tokens(tokenizador, texto_de(fila)) > MAX_TOKENS_FILA:
-                motivos[f"más de {MAX_TOKENS_FILA} tokens"] += 1
+            if contar_tokens(tokenizador, texto_de(fila)) > max_tokens:
+                motivos[f"más de {max_tokens} tokens"] += 1
                 continue
             vistas.add(clave)
             candidatas.append(fila)
@@ -321,12 +330,14 @@ def preparar_fuente(nombre: str, objetivo: int, sin_descarga: bool, tokenizador,
     tokens = [contar_tokens(tokenizador, texto_de(f)) for f in elegidas]
     destino = CARPETA_SALIDA / fuente["salida"]
     generar.escribir_jsonl(elegidas, destino)
-    return {
+    entrada = {
         "repo": fuente["repo"],
         "revision": fuente["revision"],
         "licencia": fuente["licencia"],
         "archivos": list(fuente["archivos"]),
         "salida": destino.relative_to(RAIZ).as_posix(),
+        "max_tokens_fila": max_tokens,
+        "con_razonamiento": nombre == "mates_razonadas",
         "candidatas": len(candidatas),
         "descartes": dict(motivos.most_common()),
         "quitadas_por_el_validador": quitadas,
@@ -335,6 +346,7 @@ def preparar_fuente(nombre: str, objetivo: int, sin_descarga: bool, tokenizador,
         "tokens_mediana": sorted(tokens)[len(tokens) // 2],
         "tokens_max": max(tokens),
     }
+    return entrada, elegidas
 
 
 def main(argv: list[str]) -> int:
@@ -342,20 +354,25 @@ def main(argv: list[str]) -> int:
     analizador.add_argument("--sin-descarga", action="store_true", help="falla si falta algún parquet en la caché")
     analizador.add_argument("--mates", type=int, default=FUENTES["mates"]["objetivo"], help="filas de matemáticas")
     analizador.add_argument("--codigo", type=int, default=FUENTES["codigo"]["objetivo"], help="filas de programación")
+    analizador.add_argument(
+        "--razonadas", type=int, default=FUENTES["mates_razonadas"]["objetivo"], help="filas de matemáticas razonadas"
+    )
     opciones = analizador.parse_args(argv)
     inicio = time.time()
     generar = cargar_generar()
     tokenizador = cargar_tokenizador()
-    informe = {
-        "semilla": SEMILLA,
-        "max_tokens_fila": MAX_TOKENS_FILA,
-        "fuentes": {
-            "mates": preparar_fuente("mates", opciones.mates, opciones.sin_descarga, tokenizador, generar),
-            "codigo": preparar_fuente("codigo", opciones.codigo, opciones.sin_descarga, tokenizador, generar),
-        },
-    }
+    informe = json.loads(MANIFIESTO.read_text(encoding="utf-8")) if MANIFIESTO.is_file() else {}
+    informe.update({"semilla": SEMILLA, "max_tokens_fila": MAX_TOKENS_FILA})
+    fuentes = informe.setdefault("fuentes", {})
+    fuentes["mates"], mates = preparar_fuente("mates", opciones.mates, opciones.sin_descarga, tokenizador, generar)
+    fuentes["codigo"], _ = preparar_fuente("codigo", opciones.codigo, opciones.sin_descarga, tokenizador, generar)
+    usadas = {clave_de_duplicado(f) for f in mates}
+    fuentes["mates_razonadas"], _ = preparar_fuente(
+        "mates_razonadas", opciones.razonadas, opciones.sin_descarga, tokenizador, generar, excluir=usadas
+    )
     MANIFIESTO.write_text(json.dumps(informe, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    for datos in informe["fuentes"].values():
+    for nombre in ("mates", "codigo", "mates_razonadas"):
+        datos = fuentes[nombre]
         print(
             f"[OK] {datos['salida']}: {datos['filas']} filas · {datos['tokens']} tokens · "
             f"mediana {datos['tokens_mediana']} · máx {datos['tokens_max']} · {datos['candidatas']} candidatas · "

@@ -15,19 +15,29 @@ SISTEMA_POR_DEFECTO = (
 )
 
 
-def _ids(tokenizador: Any, mensajes: list[dict]) -> list[int]:
-    salida = tokenizador.apply_chat_template(mensajes, tokenize=True, add_generation_prompt=True)
+def _ids(tokenizador: Any, mensajes: list[dict], pensar: bool = False) -> list[int]:
+    salida = tokenizador.apply_chat_template(
+        mensajes, tokenize=True, add_generation_prompt=True, enable_thinking=pensar
+    )
     if hasattr(salida, "keys"):
         salida = salida["input_ids"]
     return [int(x) for x in salida]
 
 
 @torch.no_grad()
-def responder(modelo: Modelo, tokenizador: Any, mensajes: list[dict], max_nuevos: int, en_pantalla: bool = True) -> str:
+def responder(
+    modelo: Modelo,
+    tokenizador: Any,
+    mensajes: list[dict],
+    max_nuevos: int,
+    en_pantalla: bool = True,
+    pensar: bool = False,
+) -> str:
+    """Con `pensar`, el prompt abre el canal de razonamiento del modelo; lo pensado se imprime antes de la respuesta."""
     from transformers import TextStreamer
 
     modelo.completo.eval()
-    ids = torch.tensor([_ids(tokenizador, mensajes)], dtype=torch.long, device=modelo.colocacion.dispositivo)
+    ids = torch.tensor([_ids(tokenizador, mensajes, pensar)], dtype=torch.long, device=modelo.colocacion.dispositivo)
     streamer = TextStreamer(tokenizador, skip_prompt=True, skip_special_tokens=True) if en_pantalla else None
     salida = modelo.completo.generate(
         input_ids=ids,
@@ -42,8 +52,11 @@ def responder(modelo: Modelo, tokenizador: Any, mensajes: list[dict], max_nuevos
     return tokenizador.decode(salida[0, ids.shape[1] :], skip_special_tokens=True)
 
 
-def bucle(modelo: Modelo, tokenizador: Any, max_nuevos: int = 1024, sistema: str = SISTEMA_POR_DEFECTO) -> None:
-    print("Chat listo. Escribe tu mensaje; `/nuevo` reinicia la conversación y `/salir` termina.\n")
+def bucle(
+    modelo: Modelo, tokenizador: Any, max_nuevos: int = 1024, sistema: str = SISTEMA_POR_DEFECTO, pensar: bool = False
+) -> None:
+    modo = " Modo de razonamiento activado." if pensar else ""
+    print(f"Chat listo.{modo} Escribe tu mensaje; `/nuevo` reinicia la conversación y `/salir` termina.\n")
     mensajes: list[dict] = [{"role": "system", "content": sistema}]
     while True:
         try:
@@ -61,7 +74,7 @@ def bucle(modelo: Modelo, tokenizador: Any, max_nuevos: int = 1024, sistema: str
             continue
         mensajes.append({"role": "user", "content": texto})
         print("modelo> ", end="", flush=True)
-        respuesta = responder(modelo, tokenizador, mensajes, max_nuevos)
+        respuesta = responder(modelo, tokenizador, mensajes, max_nuevos, pensar=pensar)
         print()
         mensajes.append({"role": "assistant", "content": respuesta})
 

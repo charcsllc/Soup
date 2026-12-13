@@ -10,6 +10,8 @@ safetensors==0.8.0
 huggingface-hub==2.6.0
 tokenizers==0.23.3
 numpy==2.5.5
+# Lectura de los parquet de los datasets abiertos (_fuentes/07_datos_abiertos) y de los bancos de evaluación.
+pyarrow==26.0.1
 # bitsandbytes aporta la cuantización NF4 que hace caber el modelo en 8 GB. No tiene soporte
 # para macOS: allí el motor entrena en bf16 sin cuantizar (necesita bastante más memoria).
 bitsandbytes==0.50.2; sys_platform != "darwin"
