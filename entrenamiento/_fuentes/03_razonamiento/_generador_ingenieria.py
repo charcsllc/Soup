@@ -21,6 +21,7 @@ Sin `from __future__ import annotations` a propósito: `generar.py` carga las fu
 resolverlas en ese caso.
 """
 
+import bisect
 import contextlib
 import datetime as dt
 import heapq
@@ -150,6 +151,12 @@ def exacto(valor: Fraction | int) -> str | None:
 def _num(valor: Fraction | int) -> str:
     """Para mostrar en los pasos: el valor exacto si termina en seis cifras, si no redondeado a seis."""
     return exacto(valor) or redondear(valor, 6)
+
+
+def _redondeado(valor: Fraction | int, respuesta: str) -> str:
+    """`exacto ≈ respuesta` para los pasos, o solo el valor cuando el redondeo no cambia nada."""
+    texto = _num(valor)
+    return texto if texto == respuesta else f"{texto} ≈ {respuesta}"
 
 
 def _decimal_finito(valor: Fraction | int) -> str | None:
@@ -1038,6 +1045,8 @@ def paginacion(rng: random.Random, idioma: str) -> Problema | None:
     if total % por_pagina == 0 and rng.random() < 0.7:
         return None
     paginas = -(-total // por_pagina)
+    if paginas < 2:
+        return None
     ultima = total - (paginas - 1) * por_pagina
     modo = rng.choice(("paginas", "ultima", "offset", "pagina_de"))
     contexto = t(
@@ -6453,12 +6462,16 @@ def zonas_horarias(rng: random.Random, idioma: str) -> Problema | None:
         salida = dt.datetime(2026, 6, 15, rng.randint(5, 23), rng.choice((0, 10, 20, 30, 40, 50)), tzinfo=dt.timezone(dt.timedelta(minutes=origen)))
         duracion = rng.randint(90, 15 * 60)
         llegada = (salida + dt.timedelta(minutes=duracion)).astimezone(dt.timezone(dt.timedelta(minutes=destino)))
-        dia_siguiente = llegada.date() > salida.date()
-        reloj = (llegada.hour * 60 + llegada.minute) - (salida.hour * 60 + salida.minute) + (1440 if dia_siguiente else 0)
+        dias = (llegada.date() - salida.date()).days  # −1 al cruzar la línea de cambio de fecha hacia el oeste
+        if dias not in (-1, 0, 1):
+            return None
+        reloj = (llegada.hour * 60 + llegada.minute) - (salida.hour * 60 + salida.minute) + 1440 * dias
         _exigir(reloj - (destino - origen) == duracion, "vuelo")
         esperado = str(duracion)
-        instruccion = t(idioma, f"Un vuelo sale a las {salida.strftime('%H:%M')} hora local ({_utc_txt(origen)}) y llega a las {llegada.strftime('%H:%M')} hora local ({_utc_txt(destino)}){t(idioma, ' del día siguiente', ' the next day') if dia_siguiente else ''}. ¿Cuántos minutos dura el vuelo?", f"A flight departs at {salida.strftime('%H:%M')} local time ({_utc_txt(origen)}) and lands at {llegada.strftime('%H:%M')} local time ({_utc_txt(destino)}){' the next day' if dia_siguiente else ''}. How many minutes does the flight last?")
-        lineas = [t(idioma, f"Diferencia de relojes: {llegada.strftime('%H:%M')} − {salida.strftime('%H:%M')}{' + 24 h' if dia_siguiente else ''} = {reloj} min.", f"Clock difference: {llegada.strftime('%H:%M')} − {salida.strftime('%H:%M')}{' + 24 h' if dia_siguiente else ''} = {reloj} min."), t(idioma, f"El destino va {'+' if destino - origen >= 0 else '−'}{abs(destino - origen)} min respecto al origen; se descuenta: {reloj} − ({destino - origen}) = {duracion} min.", f"The destination is {'+' if destino - origen >= 0 else '−'}{abs(destino - origen)} min relative to the origin; subtract it: {reloj} − ({destino - origen}) = {duracion} min.")]
+        que_dia = {-1: t(idioma, " del día anterior", " the previous day"), 0: "", 1: t(idioma, " del día siguiente", " the next day")}[dias]
+        ajuste_dia = {-1: " − 24 h", 0: "", 1: " + 24 h"}[dias]
+        instruccion = t(idioma, f"Un vuelo sale a las {salida.strftime('%H:%M')} hora local ({_utc_txt(origen)}) y llega a las {llegada.strftime('%H:%M')} hora local ({_utc_txt(destino)}){que_dia}. ¿Cuántos minutos dura el vuelo?", f"A flight departs at {salida.strftime('%H:%M')} local time ({_utc_txt(origen)}) and lands at {llegada.strftime('%H:%M')} local time ({_utc_txt(destino)}){que_dia}. How many minutes does the flight last?")
+        lineas = [t(idioma, f"Diferencia de relojes: {llegada.strftime('%H:%M')} − {salida.strftime('%H:%M')}{ajuste_dia} = {reloj} min.", f"Clock difference: {llegada.strftime('%H:%M')} − {salida.strftime('%H:%M')}{ajuste_dia} = {reloj} min."), t(idioma, f"El destino va {'+' if destino - origen >= 0 else '−'}{abs(destino - origen)} min respecto al origen; se descuenta: {reloj} − ({destino - origen}) = {duracion} min.", f"The destination is {'+' if destino - origen >= 0 else '−'}{abs(destino - origen)} min relative to the origin; subtract it: {reloj} − ({destino - origen}) = {duracion} min.")]
         comprobacion = t(idioma, f"en UTC: sale a las {salida.astimezone(dt.timezone.utc).strftime('%H:%M')} y llega a las {llegada.astimezone(dt.timezone.utc).strftime('%H:%M')}; {duracion} min = {duracion // 60} h {duracion % 60:02d} min.", f"in UTC: departs {salida.astimezone(dt.timezone.utc).strftime('%H:%M')} and lands {llegada.astimezone(dt.timezone.utc).strftime('%H:%M')}; {duracion} min = {duracion // 60} h {duracion % 60:02d} min.")
     elif modo in ("epoch_fecha", "epoch_hora"):
         marca = rng.randrange(1_000_000_000, 2_000_000_000)
@@ -6746,6 +6759,4496 @@ def compresion(rng: random.Random, idioma: str) -> Problema | None:
     return Problema(instruccion, pasos, respuesta, "compresion")
 
 
+# --- 69. Detectar el paso erróneo de una solución propuesta ----------------------------------------
+#
+# Metafamilia: toma un problema de cualquier otra familia, altera un número de uno de sus pasos y pide el
+# número del primer paso incorrecto. Enseña a verificar una solución ajena en vez de producirla, que es
+# lo que hace un revisor de código; la respuesta se conoce por construcción.
+
+RE_PASO_NUMERADO = re.compile(r"^(\d+)\. (.*)$")
+RE_ENTERO_SUELTO = re.compile(r"(?<![\w.:\-/^])(\d{1,9})(?![\w.:\-/^])")
+MAX_CHARS_BASE = 1800
+
+
+def _partir_pasos(pasos: str) -> tuple[list[str], list[str], list[str]] | None:
+    """Separa `pasos` en preámbulo, pasos numerados 1..n (con sus líneas de continuación) y cierre."""
+    preambulo: list[str] = []
+    numerados: list[str] = []
+    cierre: list[str] = []
+    for linea in pasos.split("\n"):
+        coincidencia = RE_PASO_NUMERADO.match(linea)
+        if coincidencia and not cierre:
+            if int(coincidencia.group(1)) != len(numerados) + 1:
+                return None
+            numerados.append(linea)
+        elif not numerados:
+            preambulo.append(linea)
+        elif cierre or linea.strip() == "" or linea.startswith(("Comprobación", "Check")):
+            cierre.append(linea)
+        else:
+            numerados[-1] += "\n" + linea
+    return preambulo, numerados, cierre
+
+
+def _enteros_alterables(linea: str) -> list[re.Match]:
+    """Enteros aislados del paso (ni fechas, ni decimales, ni exponentes) que no estén dentro de código `…`."""
+    primera_linea = linea.split("\n", 1)[0]
+    return [m for m in RE_ENTERO_SUELTO.finditer(primera_linea) if primera_linea[: m.start()].count("`") % 2 == 0]
+
+
+def _valor_alterado(rng: random.Random, original: int) -> int:
+    opciones = {original + 1, original + 2, original + 3}
+    opciones.update(v for v in (original - 1, original - 2, original - 3) if v >= 0)
+    if original >= 2:
+        opciones.add(original * 2)
+    if original >= 10:
+        opciones.update((original + 10, original - 10, original // 2))
+    opciones.discard(original)
+    return rng.choice(sorted(opciones))
+
+
+def detectar_error(rng: random.Random, idioma: str) -> Problema | None:
+    familia_base = rng.choice([f for nombre, f in FAMILIAS.items() if nombre != "detectar_error"])
+    base = familia_base(rng, idioma)
+    if base is None or len(base.instruccion) + len(base.pasos) > MAX_CHARS_BASE:
+        return None
+    partes = _partir_pasos(base.pasos)
+    if partes is None:
+        return None
+    preambulo, numerados, _cierre = partes
+    if len(numerados) < 3:
+        return None
+    candidatos = [k for k, linea in enumerate(numerados, 1) if _enteros_alterables(linea)]
+    if len(candidatos) >= 2:
+        candidatos = [k for k in candidatos if k >= 2] or candidatos
+    if not candidatos:
+        return None
+    k = rng.choice(candidatos)
+    linea_original = numerados[k - 1]
+    objetivo = rng.choice(_enteros_alterables(linea_original)[-2:])  # el último número suele ser el resultado parcial
+    original = int(objetivo.group(1))
+    nuevo = _valor_alterado(rng, original)
+    linea_alterada = linea_original[: objetivo.start(1)] + str(nuevo) + linea_original[objetivo.end(1) :]
+    _exigir(linea_alterada != linea_original and str(nuevo) != str(original), "detectar_error: la alteración no cambia el paso")
+    propuesta_lineas = numerados[:]
+    propuesta_lineas[k - 1] = linea_alterada
+    propuesta = "\n".join(preambulo + propuesta_lineas).strip()
+    # Comprobación cruzada: al volver a partir la propuesta, solo el paso k difiere del original.
+    repartido = _partir_pasos(propuesta + "\n")
+    _exigir(repartido is not None and len(repartido[1]) == len(numerados), "detectar_error: la propuesta no se vuelve a partir igual")
+    for indice, (a, b) in enumerate(zip(repartido[1], numerados), 1):
+        _exigir((a == b) == (indice != k), f"detectar_error: el paso {indice} difiere cuando no debería (o al revés)")
+    usado_despues = any(objetivo.group(1) in linea for linea in numerados[k:])
+    instruccion = t(
+        idioma,
+        f"{base.instruccion}\n\nUn compañero propone la siguiente solución. Contiene exactamente un error de cálculo. "
+        f"¿Cuál es el número del primer paso incorrecto? Responde solo con el número.\n\n{propuesta}",
+        f"{base.instruccion}\n\nA colleague proposes the following solution. It contains exactly one calculation error. "
+        f"What is the number of the first incorrect step? Answer with the number only.\n\n{propuesta}",
+    )
+    revision = [
+        t(
+            idioma,
+            f"Paso {i}: coherente con el enunciado y con los pasos anteriores.",
+            f"Step {i}: consistent with the statement and the previous steps.",
+        )
+        for i in range(1, k)
+    ]
+    texto_paso = linea_original.split(". ", 1)[1].split("\n", 1)[0]
+    revision.append(
+        t(
+            idioma,
+            f"Paso {k}: escribe {nuevo} donde el cálculo da {original}. Recalculado: «{texto_paso}».",
+            f"Step {k}: it writes {nuevo} where the computation gives {original}. Recomputed: “{texto_paso}”.",
+        )
+    )
+    if k < len(numerados):
+        revision.append(
+            t(
+                idioma,
+                f"Los pasos {k + 1} a {len(numerados)} " + ("arrastran ese valor" if usado_despues else "no corrigen ese error")
+                + f", así que el primer paso incorrecto es el {k}.",
+                f"Steps {k + 1} to {len(numerados)} " + ("carry that value forward" if usado_despues else "do not fix that error")
+                + f", so the first incorrect step is step {k}.",
+            )
+        )
+    pasos = (
+        t(
+            idioma,
+            "Reviso la propuesta paso a paso contra el enunciado, recalculando cada valor en vez de dar por buenos los números.",
+            "I review the proposal step by step against the statement, recomputing each value instead of trusting the numbers.",
+        )
+        + "\n\n"
+        + _enumerar(revision)
+        + f"\n\n{_comprobacion(idioma)}: "
+        + t(
+            idioma,
+            f"la solución correcta termina en {base.respuesta}; corregir {nuevo} por {original} en el paso {k} es el único cambio "
+            "necesario para llegar a ella.",
+            f"the correct solution ends in {base.respuesta}; replacing {nuevo} with {original} in step {k} is the only change "
+            "needed to reach it.",
+        )
+    )
+    return Problema(instruccion, pasos, str(k), "detectar_error")
+
+
+# --- 70. Calendario -------------------------------------------------------------------------------
+
+DIAS_SEMANA = {
+    "es": ("lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo"),
+    "en": ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"),
+}
+DIAS_POR_MES = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+
+
+def _es_bisiesto(ano: int) -> bool:
+    return ano % 4 == 0 and (ano % 100 != 0 or ano % 400 == 0)
+
+
+def _bisiestos_hasta(ano: int) -> int:
+    """Años bisiestos en [1, ano]."""
+    return ano // 4 - ano // 100 + ano // 400
+
+
+def _fecha_amplia(rng: random.Random) -> dt.date:
+    return dt.date(1990, 1, 1) + dt.timedelta(days=rng.randint(0, 70 * 365))
+
+
+def _zeller(fecha: dt.date) -> tuple[int, dict]:
+    """Congruencia de Zeller: devuelve el día (0 = lunes) y los valores intermedios para explicarla."""
+    q, m, ano = fecha.day, fecha.month, fecha.year
+    if m < 3:
+        m += 12
+        ano -= 1
+    k, j = ano % 100, ano // 100
+    termino_mes = (13 * (m + 1)) // 5
+    suma = q + termino_mes + k + k // 4 + j // 4 + 5 * j
+    h = suma % 7  # 0 = sábado, 1 = domingo, 2 = lunes...
+    return (h + 5) % 7, {"q": q, "m": m, "k": k, "j": j, "termino_mes": termino_mes, "suma": suma, "h": h}
+
+
+def _dia_del_ano(fecha: dt.date) -> tuple[int, list[str]]:
+    previos = sum(DIAS_POR_MES[: fecha.month - 1]) + (1 if _es_bisiesto(fecha.year) and fecha.month > 2 else 0)
+    sumandos = [str(d) for d in DIAS_POR_MES[: fecha.month - 1]]
+    if _es_bisiesto(fecha.year) and fecha.month > 2:
+        sumandos[1] = "29"
+    return previos + fecha.day, sumandos
+
+
+def _semanas_del_ano(ano: int) -> int:
+    """52 o 53 semanas ISO: 53 si el 1 de enero cae en jueves, o en miércoles en año bisiesto."""
+    primero = dt.date(ano, 1, 1).weekday()
+    return 53 if primero == 3 or (primero == 2 and _es_bisiesto(ano)) else 52
+
+
+def _calendario_dia_semana(rng: random.Random, idioma: str) -> Problema:
+    fecha = _fecha_amplia(rng)
+    indice, z = _zeller(fecha)
+    _exigir(indice == fecha.weekday(), "calendario: Zeller discrepa de datetime")
+    nombre = DIAS_SEMANA[idioma][indice]
+    instruccion = t(
+        idioma,
+        f"¿Qué día de la semana fue (o será) el {fecha.isoformat()}? Responde con el nombre del día en minúsculas y sin acentos.",
+        f"What day of the week was (or will be) {fecha.isoformat()}? Answer with the day name in lowercase.",
+    )
+    ajuste = t(
+        idioma,
+        f"Zeller trata enero y febrero como meses 13 y 14 del año anterior: q = {z['q']}, m = {z['m']}, año = {z['j']}{z['k']:02d} "
+        f"(K = {z['k']}, J = {z['j']}).",
+        f"Zeller treats January and February as months 13 and 14 of the previous year: q = {z['q']}, m = {z['m']}, year = {z['j']}{z['k']:02d} "
+        f"(K = {z['k']}, J = {z['j']}).",
+    )
+    lineas = [
+        ajuste,
+        t(
+            idioma,
+            f"Término del mes: ⌊13·(m + 1)/5⌋ = ⌊13·{z['m'] + 1}/5⌋ = {z['termino_mes']}.",
+            f"Month term: ⌊13·(m + 1)/5⌋ = ⌊13·{z['m'] + 1}/5⌋ = {z['termino_mes']}.",
+        ),
+        t(
+            idioma,
+            f"Suma: q + término + K + ⌊K/4⌋ + ⌊J/4⌋ + 5J = {z['q']} + {z['termino_mes']} + {z['k']} + {z['k'] // 4} + {z['j'] // 4} + {5 * z['j']} = {z['suma']}.",
+            f"Sum: q + term + K + ⌊K/4⌋ + ⌊J/4⌋ + 5J = {z['q']} + {z['termino_mes']} + {z['k']} + {z['k'] // 4} + {z['j'] // 4} + {5 * z['j']} = {z['suma']}.",
+        ),
+        t(
+            idioma,
+            f"h = {z['suma']} mod 7 = {z['h']}; en Zeller 0 es sábado, 1 domingo, 2 lunes…, así que h = {z['h']} es {nombre}.",
+            f"h = {z['suma']} mod 7 = {z['h']}; in Zeller 0 is Saturday, 1 Sunday, 2 Monday…, so h = {z['h']} is {nombre}.",
+        ),
+    ]
+    referencia = dt.date(fecha.year, 1, 1)
+    dias = (fecha - referencia).days
+    nombre_ref = DIAS_SEMANA[idioma][referencia.weekday()]
+    comprobacion = t(
+        idioma,
+        f"el 1 de enero de {fecha.year} fue {nombre_ref}; {dias} días después, {dias} mod 7 = {dias % 7} posiciones más adelante, cae en {nombre}.",
+        f"January 1, {fecha.year} was a {nombre_ref}; {dias} days later, {dias} mod 7 = {dias % 7} positions ahead, lands on {nombre}.",
+    )
+    _exigir((referencia.weekday() + dias) % 7 == indice, "calendario: el desplazamiento desde el 1 de enero discrepa")
+    return Problema(instruccion, _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}", nombre, "calendario")
+
+
+def _calendario_iso_semana(rng: random.Random, idioma: str) -> Problema | None:
+    fecha = _fecha_amplia(rng)
+    ordinal, _ = _dia_del_ano(fecha)
+    dia_iso = fecha.weekday() + 1
+    semana = (ordinal - dia_iso + 10) // 7
+    ano_iso = fecha.year
+    nota = ""
+    if semana == 0:
+        ano_iso -= 1
+        semana = _semanas_del_ano(ano_iso)
+        nota = t(idioma, f"Semana 0 significa que pertenece a la última semana del año anterior, que tiene {semana} semanas.", f"Week 0 means it belongs to the last week of the previous year, which has {semana} weeks.")
+    elif semana == 53 and _semanas_del_ano(fecha.year) == 52:
+        ano_iso += 1
+        semana = 1
+        nota = t(idioma, f"{fecha.year} solo tiene 52 semanas ISO, así que es la semana 1 del año siguiente.", f"{fecha.year} only has 52 ISO weeks, so it is week 1 of the next year.")
+    iso = fecha.isocalendar()
+    _exigir((iso[0], iso[1]) == (ano_iso, semana), "calendario: la semana ISO discrepa de isocalendar")
+    if rng.random() < 0.6 and not nota:
+        return None  # favorece los casos de borde (cambio de año) sin perder los normales
+    instruccion = t(
+        idioma,
+        f"¿En qué número de semana ISO 8601 cae el {fecha.isoformat()}? Responde solo con el número.",
+        f"Which ISO 8601 week number does {fecha.isoformat()} fall in? Answer with the number only.",
+    )
+    lineas = [
+        t(idioma, f"Día del año: {ordinal} (el {fecha.day} de {_mes(fecha, idioma)}).", f"Day of the year: {ordinal} ({_mes(fecha, idioma)} {fecha.day})."),
+        t(
+            idioma,
+            f"Día de la semana ISO (lunes = 1): {dia_iso} ({DIAS_SEMANA[idioma][fecha.weekday()]}).",
+            f"ISO weekday (Monday = 1): {dia_iso} ({DIAS_SEMANA[idioma][fecha.weekday()]}).",
+        ),
+        t(
+            idioma,
+            f"Semana = ⌊(día del año − día ISO + 10) / 7⌋ = ⌊({ordinal} − {dia_iso} + 10) / 7⌋ = {(ordinal - dia_iso + 10) // 7}.",
+            f"Week = ⌊(day of year − ISO weekday + 10) / 7⌋ = ⌊({ordinal} − {dia_iso} + 10) / 7⌋ = {(ordinal - dia_iso + 10) // 7}.",
+        ),
+    ]
+    if nota:
+        lineas.append(nota)
+    jueves = fecha + dt.timedelta(days=4 - dia_iso)
+    comprobacion = t(
+        idioma,
+        f"la semana ISO es la del jueves que la contiene: el jueves de esa semana es el {jueves.isoformat()}, del año {jueves.year}, "
+        f"y las semanas se numeran desde la que contiene el 4 de enero.",
+        f"the ISO week is the one of its Thursday: that week's Thursday is {jueves.isoformat()}, in year {jueves.year}, "
+        f"and weeks are numbered from the one containing January 4.",
+    )
+    _exigir(jueves.year == ano_iso, "calendario: el año del jueves no es el año ISO")
+    return Problema(instruccion, _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}", str(semana), "calendario")
+
+
+def _calendario_dia_del_ano(rng: random.Random, idioma: str) -> Problema | None:
+    fecha = _fecha_amplia(rng)
+    if fecha.month < 3:
+        return None
+    ordinal, sumandos = _dia_del_ano(fecha)
+    _exigir(ordinal == fecha.timetuple().tm_yday, "calendario: el día del año discrepa de timetuple")
+    bisiesto = _es_bisiesto(fecha.year)
+    instruccion = t(
+        idioma,
+        f"¿Qué número de día del año es el {fecha.isoformat()} (el 1 de enero es el día 1)?",
+        f"What day of the year is {fecha.isoformat()} (January 1 is day 1)?",
+    )
+    lineas = [
+        t(
+            idioma,
+            f"{fecha.year} {'es bisiesto (divisible por 4 y no por 100, o por 400), así que febrero tiene 29 días' if bisiesto else 'no es bisiesto, así que febrero tiene 28 días'}.",
+            f"{fecha.year} {'is a leap year (divisible by 4 and not by 100, or by 400), so February has 29 days' if bisiesto else 'is not a leap year, so February has 28 days'}.",
+        ),
+        t(
+            idioma,
+            f"Días de los meses completos anteriores: {' + '.join(sumandos)} = {ordinal - fecha.day}.",
+            f"Days of the previous full months: {' + '.join(sumandos)} = {ordinal - fecha.day}.",
+        ),
+        t(idioma, f"Sumo el día del mes: {ordinal - fecha.day} + {fecha.day} = {ordinal}.", f"Add the day of the month: {ordinal - fecha.day} + {fecha.day} = {ordinal}."),
+    ]
+    total = 366 if bisiesto else 365
+    restantes = total - ordinal
+    _exigir((dt.date(fecha.year, 12, 31) - fecha).days == restantes, "calendario: los días restantes discrepan")
+    comprobacion = t(
+        idioma,
+        f"quedan {total} − {ordinal} = {restantes} días hasta el 31 de diciembre, y en efecto del {fecha.isoformat()} al {fecha.year}-12-31 van {restantes} días.",
+        f"{total} − {ordinal} = {restantes} days remain until December 31, and indeed from {fecha.isoformat()} to {fecha.year}-12-31 there are {restantes} days.",
+    )
+    return Problema(instruccion, _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}", str(ordinal), "calendario")
+
+
+def _calendario_bisiestos(rng: random.Random, idioma: str) -> Problema | None:
+    inicio = rng.randint(1880, 2080)
+    fin = inicio + rng.randint(15, 140)
+    cuenta = _bisiestos_hasta(fin) - _bisiestos_hasta(inicio - 1)
+    por_iteracion = sum(1 for a in range(inicio, fin + 1) if _es_bisiesto(a))
+    _exigir(cuenta == por_iteracion, "calendario: el recuento de bisiestos discrepa")
+    seculares = [a for a in range(inicio, fin + 1) if a % 100 == 0]
+    if not seculares and rng.random() < 0.5:
+        return None
+    instruccion = t(
+        idioma,
+        f"¿Cuántos años bisiestos hay entre {inicio} y {fin}, ambos incluidos? Recuerda la regla completa del calendario gregoriano.",
+        f"How many leap years are there between {inicio} and {fin}, both inclusive? Remember the full Gregorian rule.",
+    )
+    multiplos_4 = fin // 4 - (inicio - 1) // 4
+    multiplos_100 = fin // 100 - (inicio - 1) // 100
+    multiplos_400 = fin // 400 - (inicio - 1) // 400
+    lineas = [
+        t(
+            idioma,
+            f"Múltiplos de 4 en el intervalo: ⌊{fin}/4⌋ − ⌊{inicio - 1}/4⌋ = {fin // 4} − {(inicio - 1) // 4} = {multiplos_4}.",
+            f"Multiples of 4 in the range: ⌊{fin}/4⌋ − ⌊{inicio - 1}/4⌋ = {fin // 4} − {(inicio - 1) // 4} = {multiplos_4}.",
+        ),
+        t(
+            idioma,
+            f"Múltiplos de 100 (no bisiestos salvo excepción): {multiplos_100}" + (f" ({', '.join(map(str, seculares))})." if seculares else "."),
+            f"Multiples of 100 (not leap years unless excepted): {multiplos_100}" + (f" ({', '.join(map(str, seculares))})." if seculares else "."),
+        ),
+        t(
+            idioma,
+            f"Múltiplos de 400 (vuelven a ser bisiestos): {multiplos_400}.",
+            f"Multiples of 400 (leap years again): {multiplos_400}.",
+        ),
+        t(
+            idioma,
+            f"Total: {multiplos_4} − {multiplos_100} + {multiplos_400} = {cuenta}.",
+            f"Total: {multiplos_4} − {multiplos_100} + {multiplos_400} = {cuenta}.",
+        ),
+    ]
+    primero = next(a for a in range(inicio, fin + 1) if _es_bisiesto(a))
+    ultimo = next(a for a in range(fin, inicio - 1, -1) if _es_bisiesto(a))
+    comprobacion = t(
+        idioma,
+        f"el primero es {primero} y el último {ultimo}; recorriendo año a año con la regla (divisible por 4, salvo los seculares no divisibles por 400) también salen {por_iteracion}.",
+        f"the first is {primero} and the last {ultimo}; walking year by year with the rule (divisible by 4, except centuries not divisible by 400) also gives {por_iteracion}.",
+    )
+    return Problema(instruccion, _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}", str(cuenta), "calendario")
+
+
+def _calendario_semana_a_fecha(rng: random.Random, idioma: str) -> Problema:
+    ano = rng.randint(1990, 2060)
+    semana = rng.randint(1, _semanas_del_ano(ano))
+    dia_iso = rng.choice((1, 1, 1, 5, 7))
+    cuatro_enero = dt.date(ano, 1, 4)
+    lunes_semana_1 = cuatro_enero - dt.timedelta(days=cuatro_enero.weekday())
+    fecha = lunes_semana_1 + dt.timedelta(weeks=semana - 1, days=dia_iso - 1)
+    _exigir(fecha == dt.date.fromisocalendar(ano, semana, dia_iso), "calendario: fromisocalendar discrepa")
+    nombre_dia = DIAS_SEMANA[idioma][dia_iso - 1]
+    instruccion = t(
+        idioma,
+        f"¿Qué fecha (AAAA-MM-DD) es el {nombre_dia} de la semana ISO {semana} del año {ano}?",
+        f"What date (YYYY-MM-DD) is the {nombre_dia} of ISO week {semana} of {ano}?",
+    )
+    lineas = [
+        t(
+            idioma,
+            f"La semana ISO 1 es la que contiene el 4 de enero. El {ano}-01-04 es {DIAS_SEMANA[idioma][cuatro_enero.weekday()]}, "
+            f"así que el lunes de la semana 1 es {ano}-01-04 − {cuatro_enero.weekday()} días = {lunes_semana_1.isoformat()}.",
+            f"ISO week 1 is the one containing January 4. {ano}-01-04 is a {DIAS_SEMANA[idioma][cuatro_enero.weekday()]}, "
+            f"so the Monday of week 1 is {ano}-01-04 − {cuatro_enero.weekday()} days = {lunes_semana_1.isoformat()}.",
+        ),
+        t(
+            idioma,
+            f"Avanzo {semana - 1} semanas: {lunes_semana_1.isoformat()} + {7 * (semana - 1)} días = {(lunes_semana_1 + dt.timedelta(weeks=semana - 1)).isoformat()}.",
+            f"Move forward {semana - 1} weeks: {lunes_semana_1.isoformat()} + {7 * (semana - 1)} days = {(lunes_semana_1 + dt.timedelta(weeks=semana - 1)).isoformat()}.",
+        ),
+        t(
+            idioma,
+            f"El {nombre_dia} es el día ISO {dia_iso}: sumo {dia_iso - 1} días más → {fecha.isoformat()}.",
+            f"{nombre_dia.capitalize()} is ISO day {dia_iso}: add {dia_iso - 1} more days → {fecha.isoformat()}.",
+        ),
+    ]
+    iso = fecha.isocalendar()
+    comprobacion = t(
+        idioma,
+        f"la fecha obtenida cae en el año ISO {iso[0]}, semana {iso[1]}, día {iso[2]}, que es justo lo que pedía el enunciado.",
+        f"the resulting date falls in ISO year {iso[0]}, week {iso[1]}, day {iso[2]}, exactly what the statement asked for.",
+    )
+    return Problema(instruccion, _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}", fecha.isoformat(), "calendario")
+
+
+def calendario(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("dia_semana", "iso_semana", "dia_del_ano", "bisiestos", "semana_a_fecha"))
+    return {
+        "dia_semana": _calendario_dia_semana,
+        "iso_semana": _calendario_iso_semana,
+        "dia_del_ano": _calendario_dia_del_ano,
+        "bisiestos": _calendario_bisiestos,
+        "semana_a_fecha": _calendario_semana_a_fecha,
+    }[modo](rng, idioma)
+
+
+# --- 71. Teoría de colas (M/M/1) ------------------------------------------------------------------
+
+
+def teoria_colas(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("utilizacion", "clientes_sistema", "tiempo_sistema", "tiempo_cola", "prob_vacio", "prob_mas_de_n"))
+    llegadas = rng.randint(2, 60)
+    servicio = rng.randint(llegadas + 1, llegadas + 40)
+    rho = Fraction(llegadas, servicio)
+    if rho < Fraction(1, 5):
+        return None
+    clientes = rho / (1 - rho)  # L
+    tiempo_sistema_s = Fraction(1, servicio - llegadas)  # W
+    tiempo_cola_s = rho / (servicio - llegadas)  # Wq
+    clientes_cola = rho * rho / (1 - rho)  # Lq
+    _exigir(clientes == llegadas * tiempo_sistema_s, "colas: Little (L = λW) falla")
+    _exigir(clientes_cola == llegadas * tiempo_cola_s, "colas: Little (Lq = λWq) falla")
+    _exigir(clientes == clientes_cola + rho, "colas: L ≠ Lq + ρ")
+    contexto = t(
+        idioma,
+        f"Un servicio recibe {llegadas} peticiones por segundo (llegadas de Poisson) y las atiende de una en una con tiempos de "
+        f"servicio exponenciales a razón de {servicio} por segundo (cola M/M/1 estable).",
+        f"A service receives {llegadas} requests per second (Poisson arrivals) and serves them one at a time with exponential "
+        f"service times at a rate of {servicio} per second (a stable M/M/1 queue).",
+    )
+    rho_txt = f"ρ = λ/μ = {llegadas}/{servicio} = {_num(rho)}"
+    if modo == "utilizacion":
+        respuesta = redondeo_seguro(rho * 100, 1)
+        if respuesta is None:
+            return None
+        pregunta = t(idioma, "¿Cuál es la utilización del servidor, en porcentaje con un decimal?", "What is the server utilization, as a percentage with one decimal?")
+        lineas = [
+            t(idioma, f"La utilización es la fracción de tiempo que el servidor está ocupado: {rho_txt}.", f"Utilization is the fraction of time the server is busy: {rho_txt}."),
+            t(idioma, f"En porcentaje: {_num(rho)} × 100 = {_redondeado(rho * 100, respuesta)} %.", f"As a percentage: {_num(rho)} × 100 = {_redondeado(rho * 100, respuesta)} %."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"la probabilidad de encontrar el servidor libre es 1 − ρ = {_num(1 - rho)}, y ambas suman 1.",
+            f"the probability of finding the server idle is 1 − ρ = {_num(1 - rho)}, and both add up to 1.",
+        )
+    elif modo == "clientes_sistema":
+        respuesta = redondeo_seguro(clientes, 2)
+        if respuesta is None:
+            return None
+        pregunta = t(idioma, "¿Cuántas peticiones hay en el sistema en promedio (en cola más en servicio)? Redondea a dos decimales.", "On average, how many requests are in the system (queued plus in service)? Round to two decimals.")
+        lineas = [
+            t(idioma, f"Primero la utilización: {rho_txt}.", f"First the utilization: {rho_txt}."),
+            t(idioma, f"Para M/M/1, L = ρ/(1 − ρ) = {_num(rho)}/{_num(1 - rho)} = {_redondeado(clientes, respuesta)}.", f"For M/M/1, L = ρ/(1 − ρ) = {_num(rho)}/{_num(1 - rho)} = {_redondeado(clientes, respuesta)}."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"ley de Little: L = λ·W = {llegadas} × {_num(tiempo_sistema_s)} s = {_num(clientes)}, el mismo valor.",
+            f"Little's law: L = λ·W = {llegadas} × {_num(tiempo_sistema_s)} s = {_num(clientes)}, the same value.",
+        )
+    elif modo == "tiempo_sistema":
+        respuesta = redondeo_seguro(tiempo_sistema_s * 1000, 2)
+        if respuesta is None:
+            return None
+        pregunta = t(idioma, "¿Cuál es el tiempo medio de respuesta (espera más servicio), en milisegundos con dos decimales?", "What is the mean response time (waiting plus service), in milliseconds with two decimals?")
+        lineas = [
+            t(idioma, f"Para M/M/1, W = 1/(μ − λ) = 1/({servicio} − {llegadas}) = 1/{servicio - llegadas} s.", f"For M/M/1, W = 1/(μ − λ) = 1/({servicio} − {llegadas}) = 1/{servicio - llegadas} s."),
+            t(idioma, f"En milisegundos: 1000/{servicio - llegadas} = {_redondeado(tiempo_sistema_s * 1000, respuesta)} ms.", f"In milliseconds: 1000/{servicio - llegadas} = {_redondeado(tiempo_sistema_s * 1000, respuesta)} ms."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"el servicio solo tarda 1/μ = {_num(Fraction(1000, servicio))} ms; el resto, {_num(tiempo_cola_s * 1000)} ms, es espera en cola (Wq = ρ·W), y suman W.",
+            f"service alone takes 1/μ = {_num(Fraction(1000, servicio))} ms; the rest, {_num(tiempo_cola_s * 1000)} ms, is queueing (Wq = ρ·W), and they add up to W.",
+        )
+        _exigir(Fraction(1, servicio) + tiempo_cola_s == tiempo_sistema_s, "colas: 1/μ + Wq ≠ W")
+    elif modo == "tiempo_cola":
+        respuesta = redondeo_seguro(tiempo_cola_s * 1000, 2)
+        if respuesta is None:
+            return None
+        pregunta = t(idioma, "¿Cuánto espera en cola una petición en promedio antes de empezar a ser atendida, en milisegundos con dos decimales?", "How long does a request wait in the queue on average before service starts, in milliseconds with two decimals?")
+        lineas = [
+            t(idioma, f"Utilización: {rho_txt}.", f"Utilization: {rho_txt}."),
+            t(idioma, f"Wq = ρ/(μ − λ) = {_num(rho)}/{servicio - llegadas} s = {_num(tiempo_cola_s)} s = {_redondeado(tiempo_cola_s * 1000, respuesta)} ms.", f"Wq = ρ/(μ − λ) = {_num(rho)}/{servicio - llegadas} s = {_num(tiempo_cola_s)} s = {_redondeado(tiempo_cola_s * 1000, respuesta)} ms."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"Little sobre la cola: Lq = λ·Wq = {llegadas} × {_num(tiempo_cola_s)} = {_num(clientes_cola)}, que coincide con ρ²/(1 − ρ) = {_num(clientes_cola)}.",
+            f"Little's law on the queue: Lq = λ·Wq = {llegadas} × {_num(tiempo_cola_s)} = {_num(clientes_cola)}, which matches ρ²/(1 − ρ) = {_num(clientes_cola)}.",
+        )
+    elif modo == "prob_vacio":
+        respuesta = redondeo_seguro(1 - rho, 3)
+        if respuesta is None:
+            return None
+        pregunta = t(idioma, "¿Qué probabilidad hay de que una petición que llega encuentre el sistema vacío? Redondea a tres decimales.", "What is the probability that an arriving request finds the system empty? Round to three decimals.")
+        lineas = [
+            t(idioma, f"Utilización: {rho_txt}.", f"Utilization: {rho_txt}."),
+            t(idioma, f"En M/M/1, P(0 clientes) = 1 − ρ = 1 − {_num(rho)} = {_redondeado(1 - rho, respuesta)} (por PASTA, lo que ve una llegada es la distribución estacionaria).", f"In M/M/1, P(0 customers) = 1 − ρ = 1 − {_num(rho)} = {_redondeado(1 - rho, respuesta)} (by PASTA, an arrival sees the stationary distribution)."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"P(n) = (1 − ρ)ρⁿ es geométrica y suma 1: P(0) + P(1) + … = {_num(1 - rho)} × 1/(1 − {_num(rho)}) = 1.",
+            f"P(n) = (1 − ρ)ρⁿ is geometric and sums to 1: P(0) + P(1) + … = {_num(1 - rho)} × 1/(1 − {_num(rho)}) = 1.",
+        )
+    else:
+        n = rng.randint(1, 5)
+        probabilidad = rho ** (n + 1)
+        acumulada = sum((1 - rho) * rho**k for k in range(n + 1))
+        _exigir(1 - acumulada == probabilidad, "colas: la cola de la geométrica no coincide")
+        respuesta = redondeo_seguro(probabilidad, 4)
+        if respuesta is None:
+            return None
+        pregunta = t(idioma, f"¿Qué probabilidad hay de que haya más de {n} peticiones en el sistema? Redondea a cuatro decimales.", f"What is the probability that there are more than {n} requests in the system? Round to four decimals.")
+        lineas = [
+            t(idioma, f"Utilización: {rho_txt}.", f"Utilization: {rho_txt}."),
+            t(idioma, f"En M/M/1 el número de clientes es geométrico: P(N > n) = ρ^(n+1) = {_num(rho)}^{n + 1} = {_redondeado(probabilidad, respuesta)}.", f"In M/M/1 the number of customers is geometric: P(N > n) = ρ^(n+1) = {_num(rho)}^{n + 1} = {_redondeado(probabilidad, respuesta)}."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"sumando P(0) a P({n}) con P(k) = (1 − ρ)ρᵏ sale {_num(acumulada)}, y 1 − {_num(acumulada)} = {_num(probabilidad)}.",
+            f"adding P(0) through P({n}) with P(k) = (1 − ρ)ρᵏ gives {_num(acumulada)}, and 1 − {_num(acumulada)} = {_num(probabilidad)}.",
+        )
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(f"{contexto} {pregunta}", pasos, respuesta, "teoria_colas")
+
+
+# --- 72. Índices B+ ------------------------------------------------------------------------------
+
+
+def _niveles_btree(filas: int, por_hoja: int, fanout: int) -> tuple[int, list[int]]:
+    """Número de niveles (hojas incluidas) y páginas por nivel desde las hojas hacia la raíz."""
+    paginas = [-(-filas // por_hoja)]
+    while paginas[-1] > 1:
+        paginas.append(-(-paginas[-1] // fanout))
+    return len(paginas), paginas
+
+
+def indices_btree(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("fanout", "altura", "io_busqueda", "paginas_hoja", "escaneo"))
+    pagina = rng.choice((4096, 8192, 16384))
+    cabecera = rng.choice((32, 64, 96, 128))
+    clave = rng.choice((4, 8, 12, 16, 24, 32))
+    puntero = rng.choice((4, 6, 8))
+    fanout = (pagina - cabecera) // (clave + puntero)
+    factor = rng.choice((70, 80, 90, 100))
+    por_hoja = fanout * factor // 100
+    filas = rng.randint(2, 90) * 10 ** rng.randint(4, 6)
+    niveles, por_nivel = _niveles_btree(filas, por_hoja, fanout)
+    # Segundo camino para la altura: el menor h con por_hoja · fanout^(h−1) ≥ filas.
+    h = 1
+    while por_hoja * fanout ** (h - 1) < filas:
+        h += 1
+    _exigir(h == niveles, "btree: la altura por potencias y por divisiones sucesivas discrepan")
+    contexto = t(
+        idioma,
+        f"Un índice B+ usa páginas de {pagina} bytes con {cabecera} bytes de cabecera; cada entrada ocupa {clave} bytes de clave más "
+        f"{puntero} bytes de puntero, tanto en las páginas internas como en las hojas.",
+        f"A B+ index uses {pagina}-byte pages with a {cabecera}-byte header; each entry takes {clave} bytes of key plus "
+        f"{puntero} bytes of pointer, in internal pages and leaves alike.",
+    )
+    linea_fanout = t(
+        idioma,
+        f"Entradas por página: ⌊({pagina} − {cabecera}) / ({clave} + {puntero})⌋ = ⌊{pagina - cabecera}/{clave + puntero}⌋ = {fanout}.",
+        f"Entries per page: ⌊({pagina} − {cabecera}) / ({clave} + {puntero})⌋ = ⌊{pagina - cabecera}/{clave + puntero}⌋ = {fanout}.",
+    )
+    if modo == "fanout":
+        pregunta = t(idioma, "¿Cuántas entradas caben como máximo en una página (el fan-out)?", "How many entries fit in one page at most (the fan-out)?")
+        lineas = [
+            t(idioma, f"Espacio útil: {pagina} − {cabecera} = {pagina - cabecera} bytes.", f"Usable space: {pagina} − {cabecera} = {pagina - cabecera} bytes."),
+            t(idioma, f"Cada entrada ocupa {clave} + {puntero} = {clave + puntero} bytes.", f"Each entry takes {clave} + {puntero} = {clave + puntero} bytes."),
+            linea_fanout,
+        ]
+        sobrante = (pagina - cabecera) - fanout * (clave + puntero)
+        comprobacion = t(
+            idioma,
+            f"{fanout} × {clave + puntero} = {fanout * (clave + puntero)} bytes, sobran {sobrante} (menos que una entrada), así que no cabe otra.",
+            f"{fanout} × {clave + puntero} = {fanout * (clave + puntero)} bytes, leaving {sobrante} (less than one entry), so no more fit.",
+        )
+        _exigir(0 <= sobrante < clave + puntero, "btree: el sobrante no es coherente con el fan-out")
+        respuesta = fanout
+        return Problema(f"{contexto} {pregunta}", _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}", str(respuesta), "indices_btree")
+    contexto += " " + t(
+        idioma,
+        f"La tabla tiene {filas} filas y las hojas se llenan al {factor} %.",
+        f"The table has {filas} rows and the leaves are filled to {factor} %.",
+    )
+    linea_hoja = t(
+        idioma,
+        f"Entradas reales por hoja: {fanout} × {factor} % = {por_hoja}.",
+        f"Actual entries per leaf: {fanout} × {factor} % = {por_hoja}.",
+    )
+    linea_hojas = t(
+        idioma,
+        f"Hojas: ⌈{filas}/{por_hoja}⌉ = {por_nivel[0]}.",
+        f"Leaves: ⌈{filas}/{por_hoja}⌉ = {por_nivel[0]}.",
+    )
+    niveles_txt = [
+        t(idioma, f"Nivel {i + 1} (encima): ⌈{por_nivel[i]}/{fanout}⌉ = {por_nivel[i + 1]} páginas.", f"Level {i + 1} (above): ⌈{por_nivel[i]}/{fanout}⌉ = {por_nivel[i + 1]} pages.")
+        for i in range(len(por_nivel) - 1)
+    ]
+    if modo == "paginas_hoja":
+        pregunta = t(idioma, "¿Cuántas páginas hoja tiene el índice?", "How many leaf pages does the index have?")
+        lineas = [linea_fanout, linea_hoja, linea_hojas]
+        comprobacion = t(
+            idioma,
+            f"{por_nivel[0]} hojas × {por_hoja} entradas = {por_nivel[0] * por_hoja} ≥ {filas}, y una hoja menos daría {(por_nivel[0] - 1) * por_hoja} < {filas}.",
+            f"{por_nivel[0]} leaves × {por_hoja} entries = {por_nivel[0] * por_hoja} ≥ {filas}, and one leaf fewer would give {(por_nivel[0] - 1) * por_hoja} < {filas}.",
+        )
+        _exigir((por_nivel[0] - 1) * por_hoja < filas <= por_nivel[0] * por_hoja, "btree: el número de hojas no acota las filas")
+        respuesta = por_nivel[0]
+    elif modo == "altura":
+        pregunta = t(idioma, "¿Cuántos niveles tiene el árbol, contando la raíz y las hojas?", "How many levels does the tree have, counting the root and the leaves?")
+        lineas = [linea_fanout, linea_hoja, linea_hojas, *niveles_txt, t(idioma, f"Niveles en total: {niveles}.", f"Total levels: {niveles}.")]
+        comprobacion = t(
+            idioma,
+            f"con {niveles - 1} niveles, el máximo de filas indexables sería {por_hoja} × {fanout}^{niveles - 2} = {por_hoja * fanout ** (niveles - 2)} < {filas}; "
+            f"con {niveles}, {por_hoja} × {fanout}^{niveles - 1} = {por_hoja * fanout ** (niveles - 1)} ≥ {filas}.",
+            f"with {niveles - 1} levels, the most rows indexable would be {por_hoja} × {fanout}^{niveles - 2} = {por_hoja * fanout ** (niveles - 2)} < {filas}; "
+            f"with {niveles}, {por_hoja} × {fanout}^{niveles - 1} = {por_hoja * fanout ** (niveles - 1)} ≥ {filas}.",
+        ) if niveles >= 2 else t(idioma, "todas las filas caben en una sola hoja, que hace de raíz.", "all rows fit in a single leaf, which acts as the root.")
+        respuesta = niveles
+    elif modo == "io_busqueda":
+        agrupado = rng.random() < 0.5
+        lecturas = niveles + (0 if agrupado else 1)
+        tipo = t(idioma, "agrupado (clustered): las hojas contienen las filas", "clustered: the leaves hold the rows") if agrupado else t(idioma, "secundario: cada hoja apunta a la fila en el heap de la tabla", "secondary: each leaf points to the row in the table heap")
+        pregunta = t(
+            idioma,
+            f"El índice es {tipo}. ¿Cuántas lecturas de página hacen falta, en el peor caso sin caché, para localizar una fila por su clave?",
+            f"The index is {tipo}. How many page reads are needed, in the worst case with no cache, to locate one row by its key?",
+        )
+        lineas = [linea_fanout, linea_hoja, linea_hojas, *niveles_txt, t(idioma, f"Bajar de la raíz a la hoja cuesta una lectura por nivel: {niveles}.", f"Descending from the root to the leaf costs one read per level: {niveles}.")]
+        if not agrupado:
+            lineas.append(t(idioma, f"Más una lectura de la página del heap donde está la fila: {niveles} + 1 = {lecturas}.", f"Plus one read of the heap page holding the row: {niveles} + 1 = {lecturas}."))
+        comprobacion = t(
+            idioma,
+            f"la raíz es 1 página, el nivel inferior tiene {por_nivel[-2] if niveles >= 2 else 1} y las hojas {por_nivel[0]}: cada nivel se visita una vez.",
+            f"the root is 1 page, the level below has {por_nivel[-2] if niveles >= 2 else 1} and the leaves {por_nivel[0]}: each level is visited once.",
+        )
+        respuesta = lecturas
+    else:
+        fila_bytes = rng.choice((64, 96, 128, 160, 200, 256, 320, 400, 512))
+        por_pagina = (pagina - cabecera) // fila_bytes
+        paginas_tabla = -(-filas // por_pagina)
+        _exigir((paginas_tabla - 1) * por_pagina < filas <= paginas_tabla * por_pagina, "btree: páginas de la tabla incoherentes")
+        agrupado = False
+        lecturas = niveles + 1
+        pregunta = t(
+            idioma,
+            f"Cada fila de la tabla ocupa {fila_bytes} bytes en páginas de datos del mismo tamaño y cabecera. ¿Cuántas páginas más lee un escaneo completo "
+            "de la tabla que una búsqueda puntual por el índice secundario (niveles del árbol más la página del heap)?",
+            f"Each table row takes {fila_bytes} bytes in data pages of the same size and header. How many more pages does a full table scan "
+            "read than a point lookup through the secondary index (tree levels plus the heap page)?",
+        )
+        lineas = [
+            t(idioma, f"Filas por página de datos: ⌊{pagina - cabecera}/{fila_bytes}⌋ = {por_pagina}.", f"Rows per data page: ⌊{pagina - cabecera}/{fila_bytes}⌋ = {por_pagina}."),
+            t(idioma, f"Páginas del escaneo completo: ⌈{filas}/{por_pagina}⌉ = {paginas_tabla}.", f"Full scan pages: ⌈{filas}/{por_pagina}⌉ = {paginas_tabla}."),
+            linea_fanout,
+            linea_hoja,
+            linea_hojas,
+            *niveles_txt,
+            t(idioma, f"Búsqueda puntual: {niveles} niveles + 1 página del heap = {lecturas} lecturas.", f"Point lookup: {niveles} levels + 1 heap page = {lecturas} reads."),
+            t(idioma, f"Diferencia: {paginas_tabla} − {lecturas} = {paginas_tabla - lecturas}.", f"Difference: {paginas_tabla} − {lecturas} = {paginas_tabla - lecturas}."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"el escaneo lee {paginas_tabla} × {pagina} = {paginas_tabla * pagina} bytes, unas {paginas_tabla // max(1, lecturas)} veces lo que la búsqueda por índice.",
+            f"the scan reads {paginas_tabla} × {pagina} = {paginas_tabla * pagina} bytes, about {paginas_tabla // max(1, lecturas)} times what the index lookup reads.",
+        )
+        respuesta = paginas_tabla - lecturas
+        if respuesta <= 0:
+            return None
+    return Problema(f"{contexto} {pregunta}", _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}", str(respuesta), "indices_btree")
+
+
+# --- 73. Planificación de tiempo real (prioridad fija, Rate Monotonic) -------------------------------
+
+PERIODOS_RT = (5, 8, 10, 12, 15, 20, 24, 25, 30, 40, 50, 60, 80, 100, 120)
+
+
+def _tiempo_respuesta(indice: int, periodos: list[int], costes: list[int]) -> tuple[int | None, list[int]]:
+    """Análisis de tiempo de respuesta (Joseph & Pandya) de la tarea `indice`; None si no converge dentro del periodo."""
+    r = costes[indice]
+    iteraciones = [r]
+    while True:
+        siguiente = costes[indice] + sum(-(-r // periodos[j]) * costes[j] for j in range(indice))
+        if siguiente > periodos[indice]:
+            return None, iteraciones
+        if siguiente == r:
+            return r, iteraciones
+        r = siguiente
+        iteraciones.append(r)
+
+
+def _simular_prioridad_fija(indice: int, periodos: list[int], costes: list[int], horizonte: int) -> int | None:
+    """Instante en que termina el primer trabajo de la tarea `indice` con todas liberadas en t = 0 (planificador expulsivo)."""
+    restante = [0] * len(periodos)
+    for tiempo in range(horizonte):
+        for j, periodo in enumerate(periodos):
+            if tiempo % periodo == 0:
+                restante[j] += costes[j]
+        for j in range(len(periodos)):
+            if restante[j] > 0:
+                restante[j] -= 1
+                if j == indice and restante[j] == 0:
+                    return tiempo + 1
+                break
+    return None
+
+
+def planificacion_tiempo_real(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("utilizacion", "hiperperiodo", "instancias", "respuesta", "margen_rms"))
+    n = rng.randint(3, 4)
+    periodos = sorted(rng.sample(PERIODOS_RT, n))
+    costes = [rng.randint(1, max(1, p // 4)) for p in periodos]
+    utilizacion = sum(Fraction(c, p) for c, p in zip(costes, periodos))
+    if utilizacion > 1 or utilizacion < Fraction(1, 4):
+        return None
+    hiperperiodo = math.lcm(*periodos)
+    tabla = "\n".join(
+        t(idioma, f"- τ{i + 1}: periodo {p}, cómputo {c}", f"- τ{i + 1}: period {p}, execution time {c}") for i, (p, c) in enumerate(zip(periodos, costes))
+    )
+    contexto = t(
+        idioma,
+        f"Un sistema de tiempo real ejecuta {n} tareas periódicas con plazo igual al periodo, planificadas con prioridad fija Rate Monotonic "
+        f"(menor periodo, mayor prioridad), expulsivo, y todas se liberan por primera vez en t = 0. Tiempos en milisegundos:\n{tabla}",
+        f"A real-time system runs {n} periodic tasks with deadline equal to period, scheduled with fixed-priority Rate Monotonic "
+        f"(shorter period, higher priority), preemptive, and all first released at t = 0. Times in milliseconds:\n{tabla}",
+    )
+    terminos = " + ".join(f"{c}/{p}" for c, p in zip(costes, periodos))
+    if modo == "utilizacion":
+        respuesta = redondeo_seguro(utilizacion * 100, 1)
+        if respuesta is None:
+            return None
+        por_hiperperiodo = sum(hiperperiodo // p * c for c, p in zip(costes, periodos))
+        _exigir(Fraction(por_hiperperiodo, hiperperiodo) == utilizacion, "rt: la utilización por hiperperiodo discrepa")
+        pregunta = t(idioma, "\n\n¿Cuál es la utilización total del procesador, en porcentaje con un decimal?", "\n\nWhat is the total processor utilization, as a percentage with one decimal?")
+        lineas = [
+            t(idioma, f"U = Σ Cᵢ/Tᵢ = {terminos}.", f"U = Σ Cᵢ/Tᵢ = {terminos}."),
+            t(idioma, f"Con denominador común: U = {_num(utilizacion)} → {_num(utilizacion * 100)} % ≈ {respuesta} %.", f"With a common denominator: U = {_num(utilizacion)} → {_num(utilizacion * 100)} % ≈ {respuesta} %."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"en un hiperperiodo de {hiperperiodo} ms la CPU trabaja {por_hiperperiodo} ms ({' + '.join(f'{hiperperiodo // p}×{c}' for c, p in zip(costes, periodos))}), y {por_hiperperiodo}/{hiperperiodo} = {_num(utilizacion)}.",
+            f"in a hyperperiod of {hiperperiodo} ms the CPU works {por_hiperperiodo} ms ({' + '.join(f'{hiperperiodo // p}×{c}' for c, p in zip(costes, periodos))}), and {por_hiperperiodo}/{hiperperiodo} = {_num(utilizacion)}.",
+        )
+    elif modo == "hiperperiodo":
+        candidato = periodos[-1]
+        while any(candidato % p for p in periodos):
+            candidato += periodos[-1]
+        _exigir(candidato == hiperperiodo, "rt: el mcm por múltiplos discrepa de math.lcm")
+        pregunta = t(idioma, "\n\n¿Cuál es el hiperperiodo (en ms), tras el cual el patrón de liberaciones se repite?", "\n\nWhat is the hyperperiod (in ms), after which the release pattern repeats?")
+        factores = [f"{p} = {_factorizar(p)}" for p in periodos]
+        lineas = [
+            t(idioma, f"El hiperperiodo es el mínimo común múltiplo de los periodos. Factorizo: {'; '.join(factores)}.", f"The hyperperiod is the least common multiple of the periods. Factorize: {'; '.join(factores)}."),
+            t(idioma, f"Tomo cada primo con su mayor exponente: mcm = {_factorizar(hiperperiodo)} = {hiperperiodo}.", f"Take each prime with its highest exponent: lcm = {_factorizar(hiperperiodo)} = {hiperperiodo}."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"{hiperperiodo} es divisible por todos los periodos ({', '.join(f'{hiperperiodo}/{p} = {hiperperiodo // p}' for p in periodos)}) y es el primer múltiplo de {periodos[-1]} que lo cumple.",
+            f"{hiperperiodo} is divisible by every period ({', '.join(f'{hiperperiodo}/{p} = {hiperperiodo // p}' for p in periodos)}) and is the first multiple of {periodos[-1]} that is.",
+        )
+        respuesta = str(hiperperiodo)
+    elif modo == "instancias":
+        por_tarea = [hiperperiodo // p for p in periodos]
+        total = sum(por_tarea)
+        liberaciones = sum(1 for p in periodos for tiempo in range(hiperperiodo) if tiempo % p == 0)
+        _exigir(liberaciones == total, "rt: el recuento de liberaciones simulado discrepa")
+        pregunta = t(idioma, "\n\n¿Cuántos trabajos (instancias de tarea) se liberan en total en un hiperperiodo?", "\n\nHow many jobs (task instances) are released in total during one hyperperiod?")
+        lineas = [
+            t(idioma, f"Hiperperiodo: mcm({', '.join(map(str, periodos))}) = {hiperperiodo} ms.", f"Hyperperiod: lcm({', '.join(map(str, periodos))}) = {hiperperiodo} ms."),
+            t(idioma, f"Trabajos por tarea: {', '.join(f'τ{i + 1}: {hiperperiodo}/{p} = {k}' for i, (p, k) in enumerate(zip(periodos, por_tarea)))}.", f"Jobs per task: {', '.join(f'τ{i + 1}: {hiperperiodo}/{p} = {k}' for i, (p, k) in enumerate(zip(periodos, por_tarea)))}."),
+            t(idioma, f"Total: {' + '.join(map(str, por_tarea))} = {total}.", f"Total: {' + '.join(map(str, por_tarea))} = {total}."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"la demanda total es {sum(k * c for k, c in zip(por_tarea, costes))} ms de cómputo en {hiperperiodo} ms, es decir U = {_num(utilizacion)}.",
+            f"the total demand is {sum(k * c for k, c in zip(por_tarea, costes))} ms of computation in {hiperperiodo} ms, that is U = {_num(utilizacion)}.",
+        )
+        respuesta = str(total)
+    elif modo == "respuesta":
+        indice = rng.randint(1, n - 1)
+        r, iteraciones = _tiempo_respuesta(indice, periodos, costes)
+        if r is None or r == costes[indice]:
+            return None
+        simulado = _simular_prioridad_fija(indice, periodos, costes, periodos[indice])
+        _exigir(simulado == r, f"rt: la simulación ({simulado}) discrepa del análisis ({r})")
+        pregunta = t(
+            idioma,
+            f"\n\n¿Cuál es el tiempo de respuesta en el peor caso de τ{indice + 1} (en ms), según el análisis de tiempo de respuesta?",
+            f"\n\nWhat is the worst-case response time of τ{indice + 1} (in ms), according to response-time analysis?",
+        )
+        lineas = [
+            t(
+                idioma,
+                f"El peor caso de τ{indice + 1} ocurre en el instante crítico t = 0, con todas las tareas de mayor prioridad (τ1…τ{indice}) liberadas a la vez. "
+                f"Itero R = C + Σ ⌈R/Tⱼ⌉·Cⱼ sobre las de mayor prioridad, empezando con R₀ = C = {costes[indice]}.",
+                f"The worst case for τ{indice + 1} occurs at the critical instant t = 0, with all higher-priority tasks (τ1…τ{indice}) released together. "
+                f"Iterate R = C + Σ ⌈R/Tⱼ⌉·Cⱼ over the higher-priority tasks, starting from R₀ = C = {costes[indice]}.",
+            )
+        ]
+        for paso, actual in enumerate(iteraciones):
+            interferencia = " + ".join(f"⌈{actual}/{periodos[j]}⌉·{costes[j]}" for j in range(indice))
+            valor = costes[indice] + sum(-(-actual // periodos[j]) * costes[j] for j in range(indice))
+            lineas.append(f"R{paso + 1} = {costes[indice]} + {interferencia} = {valor}" + ("" if valor != actual else t(idioma, " (converge).", " (converges).")))
+        comprobacion = t(
+            idioma,
+            f"simulando el planificador desde t = 0, τ{indice + 1} termina su primer trabajo en t = {simulado} ms, dentro de su plazo de {periodos[indice]} ms.",
+            f"simulating the scheduler from t = 0, τ{indice + 1} finishes its first job at t = {simulado} ms, within its {periodos[indice]} ms deadline.",
+        )
+        respuesta = str(r)
+    else:
+        cota = n * (2 ** (1 / n) - 1)
+        cota_alt = n * (math.exp(math.log(2) / n) - 1)
+        _exigir(abs(cota - cota_alt) < 1e-9, "rt: la cota de Liu y Layland discrepa entre dos cálculos")
+        margen = Fraction(cota) * 100 - utilizacion * 100
+        respuesta = redondeo_seguro(margen, 2)
+        if respuesta is None or abs(margen) < Fraction(1, 2):
+            return None
+        pregunta = t(
+            idioma,
+            "\n\nLa cota de utilización de Liu y Layland garantiza la planificabilidad RM si U ≤ n(2^(1/n) − 1). ¿Cuántos puntos porcentuales "
+            "quedan entre la cota y la utilización del sistema (cota − U, con dos decimales; negativo si la supera)?",
+            "\n\nThe Liu and Layland utilization bound guarantees RM schedulability if U ≤ n(2^(1/n) − 1). How many percentage points "
+            "lie between the bound and the system utilization (bound − U, two decimals; negative if U exceeds it)?",
+        )
+        lineas = [
+            t(idioma, f"U = {terminos} = {_num(utilizacion)} = {_num(utilizacion * 100)} %.", f"U = {terminos} = {_num(utilizacion)} = {_num(utilizacion * 100)} %."),
+            t(idioma, f"Cota para n = {n}: {n}·(2^(1/{n}) − 1) = {n}·({redondear(Fraction(2 ** (1 / n)), 4)} − 1) = {redondear(Fraction(cota), 4)} = {redondear(Fraction(cota) * 100, 2)} %.", f"Bound for n = {n}: {n}·(2^(1/{n}) − 1) = {n}·({redondear(Fraction(2 ** (1 / n)), 4)} − 1) = {redondear(Fraction(cota), 4)} = {redondear(Fraction(cota) * 100, 2)} %."),
+            t(idioma, f"Margen: {redondear(Fraction(cota) * 100, 2)} − {_num(utilizacion * 100)} ≈ {respuesta} puntos.", f"Margin: {redondear(Fraction(cota) * 100, 2)} − {_num(utilizacion * 100)} ≈ {respuesta} points."),
+        ]
+        comprobacion = t(
+            idioma,
+            "la cota es suficiente pero no necesaria: superarla no implica perder plazos, solo que hace falta el análisis exacto de tiempo de respuesta."
+            if margen < 0
+            else f"al estar por debajo de la cota ({_num(utilizacion * 100)} % ≤ {redondear(Fraction(cota) * 100, 2)} %), las {n} tareas cumplen sus plazos sin más análisis.",
+            "the bound is sufficient but not necessary: exceeding it does not imply missed deadlines, only that exact response-time analysis is needed."
+            if margen < 0
+            else f"being below the bound ({_num(utilizacion * 100)} % ≤ {redondear(Fraction(cota) * 100, 2)} %), the {n} tasks meet their deadlines without further analysis.",
+        )
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(contexto + pregunta, pasos, respuesta, "planificacion_tiempo_real")
+
+
+def _factorizar(n: int) -> str:
+    factores: list[str] = []
+    resto, primo = n, 2
+    while resto > 1:
+        exponente = 0
+        while resto % primo == 0:
+            resto //= primo
+            exponente += 1
+        if exponente:
+            factores.append(f"{primo}^{exponente}" if exponente > 1 else str(primo))
+        primo += 1
+    return "·".join(factores) or "1"
+
+
+# --- 74. Grafos avanzados: árbol de expansión mínimo, ciclos, órdenes topológicos --------------------
+
+
+def _kruskal(n: int, aristas: list[tuple[int, int, int]]) -> tuple[int, list[tuple[int, int, int]], list[tuple[int, int, int]]]:
+    padre = list(range(n))
+
+    def raiz(x: int) -> int:
+        while padre[x] != x:
+            padre[x] = padre[padre[x]]
+            x = padre[x]
+        return x
+
+    peso, elegidas, rechazadas = 0, [], []
+    for u, v, w in sorted(aristas, key=lambda a: (a[2], a[0], a[1])):
+        ru, rv = raiz(u), raiz(v)
+        if ru == rv:
+            rechazadas.append((u, v, w))
+        else:
+            padre[ru] = rv
+            elegidas.append((u, v, w))
+            peso += w
+    return peso, elegidas, rechazadas
+
+
+def _prim(n: int, aristas: list[tuple[int, int, int]]) -> int:
+    vecinos: dict[int, list[tuple[int, int]]] = {i: [] for i in range(n)}
+    for u, v, w in aristas:
+        vecinos[u].append((w, v))
+        vecinos[v].append((w, u))
+    visitados = {0}
+    monticulo = sorted(vecinos[0])
+    heapq.heapify(monticulo)
+    peso = 0
+    while monticulo and len(visitados) < n:
+        w, v = heapq.heappop(monticulo)
+        if v in visitados:
+            continue
+        visitados.add(v)
+        peso += w
+        for arista in vecinos[v]:
+            if arista[1] not in visitados:
+                heapq.heappush(monticulo, arista)
+    return peso
+
+
+def _grafos_mst(rng: random.Random, idioma: str) -> Problema | None:
+    n = rng.randint(5, 7)
+    aristas = _grafo_conexo(rng, n, rng.randint(3, 5), True)
+    peso, elegidas, rechazadas = _kruskal(n, aristas)
+    _exigir(peso == _prim(n, aristas), "mst: Kruskal y Prim discrepan")
+    if not rechazadas:
+        return None
+    descripcion = ", ".join(f"{_letra(u)}-{_letra(v)} ({w})" for u, v, w in aristas)
+    instruccion = t(
+        idioma,
+        f"Un grafo no dirigido tiene los nodos {', '.join(_letra(i) for i in range(n))} y estas aristas con su peso: {descripcion}. "
+        "¿Cuál es el peso total de su árbol de expansión mínimo?",
+        f"An undirected graph has nodes {', '.join(_letra(i) for i in range(n))} and these weighted edges: {descripcion}. "
+        "What is the total weight of its minimum spanning tree?",
+    )
+    orden = sorted(aristas, key=lambda a: (a[2], a[0], a[1]))
+    lineas = [
+        t(
+            idioma,
+            f"Kruskal: ordeno las aristas por peso ({', '.join(f'{_letra(u)}-{_letra(v)} {w}' for u, v, w in orden)}) y acepto cada una si no cierra un ciclo.",
+            f"Kruskal: sort the edges by weight ({', '.join(f'{_letra(u)}-{_letra(v)} {w}' for u, v, w in orden)}) and accept each one unless it closes a cycle.",
+        )
+    ]
+    acumulado = 0
+    for u, v, w in orden:
+        if (u, v, w) in elegidas:
+            acumulado += w
+            lineas.append(t(idioma, f"{_letra(u)}-{_letra(v)} ({w}): une dos componentes, la tomo; acumulado {acumulado}.", f"{_letra(u)}-{_letra(v)} ({w}): joins two components, take it; running total {acumulado}."))
+        else:
+            lineas.append(t(idioma, f"{_letra(u)}-{_letra(v)} ({w}): cerraría un ciclo, la descarto.", f"{_letra(u)}-{_letra(v)} ({w}): would close a cycle, skip it."))
+    lineas.append(t(idioma, f"Con {n - 1} aristas el árbol está completo: peso {peso}.", f"With {n - 1} edges the tree is complete: weight {peso}."))
+    comprobacion = t(
+        idioma,
+        f"Prim desde {_letra(0)}, añadiendo siempre la arista más barata que sale del árbol, también suma {peso}; y el árbol tiene {len(elegidas)} = n − 1 aristas.",
+        f"Prim from {_letra(0)}, always adding the cheapest edge leaving the tree, also totals {peso}; and the tree has {len(elegidas)} = n − 1 edges.",
+    )
+    _exigir(len(elegidas) == n - 1, "mst: el árbol no tiene n − 1 aristas")
+    return Problema(instruccion, _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}", str(peso), "grafos_avanzados")
+
+
+def _grafos_ciclos(rng: random.Random, idioma: str) -> Problema | None:
+    n = rng.randint(5, 8)
+    aristas = _grafo_conexo(rng, n, rng.randint(2, 6), False)
+    m = len(aristas)
+    independientes = m - n + 1
+    _, _, rechazadas = _kruskal(n, aristas)
+    _exigir(len(rechazadas) == independientes, "ciclos: las aristas rechazadas por Kruskal no coinciden con m − n + 1")
+    if independientes < 2:
+        return None
+    descripcion = ", ".join(f"{_letra(u)}-{_letra(v)}" for u, v, _ in aristas)
+    instruccion = t(
+        idioma,
+        f"Un grafo conexo no dirigido tiene {n} nodos ({', '.join(_letra(i) for i in range(n))}) y estas {m} aristas: {descripcion}. "
+        "¿Cuántas aristas, como mínimo, hay que quitar para que no quede ningún ciclo (es decir, cuántos ciclos independientes tiene)?",
+        f"A connected undirected graph has {n} nodes ({', '.join(_letra(i) for i in range(n))}) and these {m} edges: {descripcion}. "
+        "What is the minimum number of edges to remove so that no cycle remains (that is, how many independent cycles does it have)?",
+    )
+    lineas = [
+        t(idioma, f"Un árbol de expansión de {n} nodos tiene exactamente n − 1 = {n - 1} aristas y ningún ciclo.", f"A spanning tree on {n} nodes has exactly n − 1 = {n - 1} edges and no cycles."),
+        t(idioma, f"Cada arista de más cierra un ciclo independiente: m − (n − 1) = {m} − {n - 1} = {independientes}.", f"Each extra edge closes one independent cycle: m − (n − 1) = {m} − {n - 1} = {independientes}."),
+        t(idioma, f"Quitando esas {independientes} aristas (una por ciclo) queda un árbol; con menos, alguna arista sobrante seguiría cerrando un ciclo.", f"Removing those {independientes} edges (one per cycle) leaves a tree; with fewer, some extra edge would still close a cycle."),
+    ]
+    comprobacion = t(
+        idioma,
+        f"Kruskal sobre el grafo descarta exactamente {len(rechazadas)} aristas por cerrar ciclo ({', '.join(f'{_letra(u)}-{_letra(v)}' for u, v, _ in rechazadas)}).",
+        f"Kruskal on the graph discards exactly {len(rechazadas)} edges for closing a cycle ({', '.join(f'{_letra(u)}-{_letra(v)}' for u, v, _ in rechazadas)}).",
+    )
+    return Problema(instruccion, _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}", str(independientes), "grafos_avanzados")
+
+
+def _ordenes_topologicos(n: int, aristas: list[tuple[int, int]]) -> int:
+    """Número de extensiones lineales por programación dinámica sobre subconjuntos."""
+    predecesores = [0] * n
+    for u, v in aristas:
+        predecesores[v] |= 1 << u
+    formas = {0: 1}
+    for mascara in range(1 << n):
+        if mascara not in formas:
+            continue
+        for v in range(n):
+            if not mascara >> v & 1 and predecesores[v] & mascara == predecesores[v]:
+                formas[mascara | 1 << v] = formas.get(mascara | 1 << v, 0) + formas[mascara]
+    return formas.get((1 << n) - 1, 0)
+
+
+def _grafos_topologico(rng: random.Random, idioma: str) -> Problema | None:
+    n = rng.randint(5, 6)
+    orden = list(range(n))
+    rng.shuffle(orden)
+    posibles = [(orden[i], orden[j]) for i in range(n) for j in range(i + 1, n)]
+    aristas = rng.sample(posibles, rng.randint(n - 1, n + 2))
+    cuenta = _ordenes_topologicos(n, aristas)
+    if not 2 <= cuenta <= 60:
+        return None
+    por_fuerza_bruta = sum(
+        1 for permutacion in itertools.permutations(range(n)) if all(permutacion.index(u) < permutacion.index(v) for u, v in aristas)
+    )
+    _exigir(por_fuerza_bruta == cuenta, "topológico: la fuerza bruta discrepa de la programación dinámica")
+    descripcion = ", ".join(f"{_letra(u)} → {_letra(v)}" for u, v in aristas)
+    instruccion = t(
+        idioma,
+        f"Un sistema de construcción tiene {n} tareas ({', '.join(_letra(i) for i in range(n))}) y estas dependencias (X → Y significa que X debe terminar antes de empezar Y): {descripcion}. "
+        "¿Cuántos órdenes de ejecución secuencial distintos respetan todas las dependencias?",
+        f"A build system has {n} tasks ({', '.join(_letra(i) for i in range(n))}) and these dependencies (X → Y means X must finish before Y starts): {descripcion}. "
+        "How many distinct sequential execution orders respect all the dependencies?",
+    )
+    entrada = [0] * n
+    for _, v in aristas:
+        entrada[v] += 1
+    fuentes = [_letra(v) for v in range(n) if entrada[v] == 0]
+    lineas = [
+        t(
+            idioma,
+            f"Cuento las extensiones lineales del DAG: elijo en cada paso una tarea sin dependencias pendientes. Tareas iniciales posibles: {', '.join(fuentes)}.",
+            f"Count the linear extensions of the DAG: at each step pick a task with no pending dependencies. Possible first tasks: {', '.join(fuentes)}.",
+        ),
+        t(
+            idioma,
+            "Programación dinámica sobre conjuntos de tareas ya ejecutadas: formas(S) = Σ formas(S − {v}) para cada v de S cuyos predecesores están todos en S − {v}; "
+            f"formas(∅) = 1 y la respuesta es formas(todas) = {cuenta}.",
+            "Dynamic programming over sets of finished tasks: ways(S) = Σ ways(S − {v}) for each v in S whose predecessors are all in S − {v}; "
+            f"ways(∅) = 1 and the answer is ways(all) = {cuenta}.",
+        ),
+    ]
+    comprobacion = t(
+        idioma,
+        f"de las {math.factorial(n)} permutaciones de {n} tareas, exactamente {por_fuerza_bruta} cumplen las {len(aristas)} restricciones al comprobarlas una a una.",
+        f"of the {math.factorial(n)} permutations of {n} tasks, exactly {por_fuerza_bruta} satisfy the {len(aristas)} constraints when checked one by one.",
+    )
+    return Problema(instruccion, _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}", str(cuenta), "grafos_avanzados")
+
+
+def _grafos_grado(rng: random.Random, idioma: str) -> Problema | None:
+    n = rng.randint(6, 8)
+    aristas = _grafo_conexo(rng, n, rng.randint(3, 7), False)
+    grados = [0] * n
+    for u, v, _ in aristas:
+        grados[u] += 1
+        grados[v] += 1
+    maximo = max(grados)
+    candidatos = [v for v in range(n) if grados[v] == maximo]
+    if len(candidatos) != 1:
+        return None
+    _exigir(sum(grados) == 2 * len(aristas), "grado: la suma de grados no es 2m")
+    descripcion = ", ".join(f"{_letra(u)}-{_letra(v)}" for u, v, _ in aristas)
+    instruccion = t(
+        idioma,
+        f"Un grafo no dirigido tiene las aristas {descripcion}. ¿Qué nodo tiene mayor grado? Responde con su letra en minúscula.",
+        f"An undirected graph has the edges {descripcion}. Which node has the highest degree? Answer with its lowercase letter.",
+    )
+    lineas = [
+        t(idioma, f"Grado de cada nodo (número de aristas incidentes): {', '.join(f'{_letra(v)} = {grados[v]}' for v in range(n))}.", f"Degree of each node (number of incident edges): {', '.join(f'{_letra(v)} = {grados[v]}' for v in range(n))}."),
+        t(idioma, f"El máximo es {maximo}, solo en {_letra(candidatos[0])}.", f"The maximum is {maximo}, only at {_letra(candidatos[0])}."),
+    ]
+    comprobacion = t(
+        idioma,
+        f"la suma de grados es {sum(grados)} = 2 × {len(aristas)} aristas, como exige el lema del apretón de manos.",
+        f"the degrees add up to {sum(grados)} = 2 × {len(aristas)} edges, as the handshake lemma requires.",
+    )
+    return Problema(instruccion, _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}", _letra(candidatos[0]).lower(), "grafos_avanzados")
+
+
+def grafos_avanzados(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("mst", "ciclos", "topologico", "grado"))
+    return {"mst": _grafos_mst, "ciclos": _grafos_ciclos, "topologico": _grafos_topologico, "grado": _grafos_grado}[modo](rng, idioma)
+
+
+# --- 75. Presupuesto de error (SLO) -----------------------------------------------------------------
+
+SLOS = ("99", "99.5", "99.9", "99.95", "99.99")
+PERIODOS_SLO = {
+    "es": ((7, "7 días"), (28, "28 días"), (30, "30 días"), (90, "90 días")),
+    "en": ((7, "7 days"), (28, "28 days"), (30, "30 days"), (90, "90 days")),
+}
+
+
+def slo_presupuesto(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("presupuesto_minutos", "restante", "tasa_quemado", "fallos_permitidos"))
+    slo_txt = rng.choice(SLOS)
+    slo = Fraction(slo_txt) / 100
+    permitido = 1 - slo
+    indice = rng.randrange(4)
+    dias, periodo_txt = PERIODOS_SLO[idioma][indice]
+    minutos_periodo = dias * 24 * 60
+    presupuesto = permitido * minutos_periodo
+    _exigir(presupuesto == Fraction(dias * 86400) * permitido / 60, "slo: el presupuesto en minutos y en segundos discrepan")
+    contexto = t(
+        idioma,
+        f"Un servicio tiene un SLO de disponibilidad del {slo_txt} % medido en ventanas de {periodo_txt}.",
+        f"A service has an availability SLO of {slo_txt} % measured over {periodo_txt} windows.",
+    )
+    linea_permitido = t(
+        idioma,
+        f"Fracción de indisponibilidad permitida: 100 % − {slo_txt} % = {_num(permitido * 100)} % = {_num(permitido)}.",
+        f"Allowed unavailability fraction: 100 % − {slo_txt} % = {_num(permitido * 100)} % = {_num(permitido)}.",
+    )
+    linea_presupuesto = t(
+        idioma,
+        f"Minutos de la ventana: {dias} × 24 × 60 = {minutos_periodo}. Presupuesto de error: {minutos_periodo} × {_num(permitido)} = {_num(presupuesto)} min.",
+        f"Minutes in the window: {dias} × 24 × 60 = {minutos_periodo}. Error budget: {minutos_periodo} × {_num(permitido)} = {_num(presupuesto)} min.",
+    )
+    if modo == "presupuesto_minutos":
+        respuesta = redondeo_seguro(presupuesto, 2)
+        if respuesta is None:
+            return None
+        pregunta = t(idioma, "¿Cuántos minutos de caída total admite el presupuesto de error en una ventana? Redondea a dos decimales.", "How many minutes of total downtime does the error budget allow per window? Round to two decimals.")
+        lineas = [linea_permitido, linea_presupuesto]
+        comprobacion = t(
+            idioma,
+            f"en segundos: {dias * 86400} × {_num(permitido)} = {_num(presupuesto * 60)} s, que son {_num(presupuesto)} min; y {_num(presupuesto)}/{minutos_periodo} = {_num(permitido)}.",
+            f"in seconds: {dias * 86400} × {_num(permitido)} = {_num(presupuesto * 60)} s, which is {_num(presupuesto)} min; and {_num(presupuesto)}/{minutos_periodo} = {_num(permitido)}.",
+        )
+    elif modo == "restante":
+        incidentes = [rng.randint(3, 60) for _ in range(rng.randint(2, 4))]
+        consumido = sum(incidentes)
+        restante = presupuesto - consumido
+        respuesta = redondeo_seguro(restante, 2)
+        if respuesta is None or abs(restante) < Fraction(1, 2):
+            return None
+        porcentaje = Fraction(consumido) / presupuesto * 100
+        pregunta = t(
+            idioma,
+            f"En la ventana actual ha habido incidentes de {', '.join(map(str, incidentes))} minutos de caída total. ¿Cuántos minutos de presupuesto de error quedan? "
+            "Redondea a dos decimales; si se ha agotado, responde con el valor negativo.",
+            f"In the current window there were incidents of {', '.join(map(str, incidentes))} minutes of total downtime. How many minutes of error budget remain? "
+            "Round to two decimals; if it is exhausted, answer with the negative value.",
+        )
+        lineas = [
+            linea_permitido,
+            linea_presupuesto,
+            t(idioma, f"Consumido: {' + '.join(map(str, incidentes))} = {consumido} min.", f"Consumed: {' + '.join(map(str, incidentes))} = {consumido} min."),
+            t(idioma, f"Restante: {_num(presupuesto)} − {consumido} = {_redondeado(restante, respuesta)} min.", f"Remaining: {_num(presupuesto)} − {consumido} = {_redondeado(restante, respuesta)} min."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"se ha gastado el {redondear(porcentaje, 1)} % del presupuesto; " + ("supera el 100 %, coherente con un restante negativo." if restante < 0 else "queda por debajo del 100 %, coherente con un restante positivo."),
+            f"{redondear(porcentaje, 1)} % of the budget has been spent; " + ("above 100 %, consistent with a negative remainder." if restante < 0 else "below 100 %, consistent with a positive remainder."),
+        )
+        _exigir((porcentaje > 100) == (restante < 0), "slo: el porcentaje consumido y el signo del restante no concuerdan")
+    elif modo == "tasa_quemado":
+        tasa_error = Fraction(rng.choice((1, 2, 3, 5, 8, 10, 15, 20, 25, 40, 50)), 1000)  # fracción de peticiones fallidas
+        quemado = tasa_error / permitido
+        if quemado < 1 or quemado > 60:
+            return None
+        horas_agotar = Fraction(dias * 24) / quemado
+        respuesta = redondeo_seguro(horas_agotar, 2)
+        if respuesta is None:
+            return None
+        pregunta = t(
+            idioma,
+            f"Ahora mismo falla el {_num(tasa_error * 100)} % de las peticiones de forma sostenida. Si se mantiene, ¿en cuántas horas se agota el presupuesto de error completo de la ventana? Redondea a dos decimales.",
+            f"Right now {_num(tasa_error * 100)} % of requests are failing steadily. If that continues, in how many hours is the window's entire error budget exhausted? Round to two decimals.",
+        )
+        lineas = [
+            linea_permitido,
+            t(
+                idioma,
+                f"Tasa de quemado (burn rate) = error observado / error permitido = {_num(tasa_error)} / {_num(permitido)} = {_num(quemado)}: se consume presupuesto {_num(quemado)} veces más rápido de lo sostenible.",
+                f"Burn rate = observed error / allowed error = {_num(tasa_error)} / {_num(permitido)} = {_num(quemado)}: budget is consumed {_num(quemado)} times faster than sustainable.",
+            ),
+            t(
+                idioma,
+                f"A ritmo 1 el presupuesto dura toda la ventana ({dias * 24} h); a ritmo {_num(quemado)} dura {dias * 24} / {_num(quemado)} = {_redondeado(horas_agotar, respuesta)} h.",
+                f"At rate 1 the budget lasts the whole window ({dias * 24} h); at rate {_num(quemado)} it lasts {dias * 24} / {_num(quemado)} = {_redondeado(horas_agotar, respuesta)} h.",
+            ),
+        ]
+        consumido_min = horas_agotar * 60 * tasa_error
+        _exigir(consumido_min == presupuesto, "slo: el presupuesto consumido al agotarse no coincide con el presupuesto")
+        comprobacion = t(
+            idioma,
+            f"en {_num(horas_agotar)} h con un {_num(tasa_error * 100)} % de fallos se acumulan {_num(horas_agotar)} × 60 × {_num(tasa_error)} = {_num(consumido_min)} minutos equivalentes de caída, exactamente el presupuesto de {_num(presupuesto)} min.",
+            f"in {_num(horas_agotar)} h with {_num(tasa_error * 100)} % failures, {_num(horas_agotar)} × 60 × {_num(tasa_error)} = {_num(consumido_min)} equivalent minutes of downtime accumulate, exactly the {_num(presupuesto)} min budget.",
+        )
+    else:
+        peticiones = rng.randint(1, 95) * 10 ** rng.randint(4, 6)
+        fallos = math.floor(peticiones * permitido)
+        if fallos < 1:
+            return None
+        _exigir(Fraction(peticiones - fallos, peticiones) >= slo > Fraction(peticiones - fallos - 1, peticiones), "slo: el máximo de fallos no acota el SLO")
+        respuesta = str(fallos)
+        pregunta = t(
+            idioma,
+            f"Si en la ventana se atienden {peticiones} peticiones, ¿cuántas pueden fallar como máximo sin incumplir el SLO (medido como fracción de peticiones correctas)?",
+            f"If {peticiones} requests are served in the window, how many may fail at most without breaching the SLO (measured as the fraction of successful requests)?",
+        )
+        lineas = [
+            linea_permitido,
+            t(idioma, f"Fallos permitidos: ⌊{peticiones} × {_num(permitido)}⌋ = ⌊{_num(peticiones * permitido)}⌋ = {fallos}.", f"Allowed failures: ⌊{peticiones} × {_num(permitido)}⌋ = ⌊{_num(peticiones * permitido)}⌋ = {fallos}."),
+        ]
+        necesarias = math.ceil(peticiones * slo)
+        _exigir(peticiones - fallos == necesarias, "slo: correctas necesarias y fallos permitidos no cuadran")
+        comprobacion = t(
+            idioma,
+            f"el SLO exige al menos ⌈{peticiones} × {_num(slo)}⌉ = {necesarias} peticiones correctas; con {fallos} fallos quedan exactamente {necesarias}, y con {fallos + 1} quedarían {necesarias - 1}, una menos de las necesarias.",
+            f"the SLO requires at least ⌈{peticiones} × {_num(slo)}⌉ = {necesarias} successful requests; with {fallos} failures exactly {necesarias} remain, and with {fallos + 1} only {necesarias - 1} would, one short.",
+        )
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(f"{contexto} {pregunta}", pasos, respuesta, "slo_presupuesto")
+
+
+# --- 76. Recursos en Kubernetes ---------------------------------------------------------------------
+
+
+def kubernetes_recursos(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("pods_por_nodo", "hpa_replicas", "rolling_update", "cpu_total", "pdb"))
+    if modo == "pods_por_nodo":
+        cpu_nodo = rng.choice((1900, 3800, 7800, 15800, 31600))
+        mem_nodo = rng.choice((3500, 7200, 14800, 30000, 61000))
+        cpu_pod = rng.choice((100, 200, 250, 500, 750, 1000, 1500))
+        mem_pod = rng.choice((128, 256, 384, 512, 768, 1024, 2048))
+        por_cpu, por_mem = cpu_nodo // cpu_pod, mem_nodo // mem_pod
+        if por_cpu == por_mem:
+            return None
+        pods = min(por_cpu, por_mem)
+        # Segundo camino: ir añadiendo pods hasta que un recurso no alcance.
+        simulados = 0
+        while (simulados + 1) * cpu_pod <= cpu_nodo and (simulados + 1) * mem_pod <= mem_nodo:
+            simulados += 1
+        _exigir(simulados == pods, "k8s: la simulación de pods por nodo discrepa")
+        limitante = t(idioma, "la CPU", "CPU") if por_cpu < por_mem else t(idioma, "la memoria", "memory")
+        instruccion = t(
+            idioma,
+            f"Un nodo de Kubernetes tiene {cpu_nodo}m de CPU y {mem_nodo} Mi de memoria asignables. Cada pod de un Deployment pide (requests) {cpu_pod}m de CPU y {mem_pod} Mi de memoria. "
+            "¿Cuántos pods de ese Deployment puede programar el scheduler en el nodo como máximo?",
+            f"A Kubernetes node has {cpu_nodo}m of CPU and {mem_nodo} Mi of memory allocatable. Each pod of a Deployment requests {cpu_pod}m of CPU and {mem_pod} Mi of memory. "
+            "How many pods of that Deployment can the scheduler place on the node at most?",
+        )
+        lineas = [
+            t(idioma, f"Por CPU: ⌊{cpu_nodo}/{cpu_pod}⌋ = {por_cpu} pods.", f"By CPU: ⌊{cpu_nodo}/{cpu_pod}⌋ = {por_cpu} pods."),
+            t(idioma, f"Por memoria: ⌊{mem_nodo}/{mem_pod}⌋ = {por_mem} pods.", f"By memory: ⌊{mem_nodo}/{mem_pod}⌋ = {por_mem} pods."),
+            t(idioma, f"El scheduler exige que quepan ambas requests: min({por_cpu}, {por_mem}) = {pods}; el recurso limitante es {limitante}.", f"The scheduler requires both requests to fit: min({por_cpu}, {por_mem}) = {pods}; the binding resource is {limitante}."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"{pods} pods usan {pods * cpu_pod}m ≤ {cpu_nodo}m y {pods * mem_pod} Mi ≤ {mem_nodo} Mi; el pod {pods + 1} necesitaría {(pods + 1) * cpu_pod}m y {(pods + 1) * mem_pod} Mi, y al menos uno no cabe.",
+            f"{pods} pods use {pods * cpu_pod}m ≤ {cpu_nodo}m and {pods * mem_pod} Mi ≤ {mem_nodo} Mi; pod {pods + 1} would need {(pods + 1) * cpu_pod}m and {(pods + 1) * mem_pod} Mi, and at least one does not fit.",
+        )
+        respuesta = str(pods)
+    elif modo == "hpa_replicas":
+        actuales = rng.randint(2, 12)
+        objetivo = rng.choice((50, 60, 70, 75, 80))
+        uso = rng.randint(20, 160)
+        minimo, maximo = rng.choice((1, 2, 3)), rng.choice((10, 15, 20, 30))
+        if uso == objetivo:
+            return None
+        bruto = Fraction(actuales * uso, objetivo)
+        deseadas_sin_tope = math.ceil(bruto)
+        deseadas = max(minimo, min(maximo, deseadas_sin_tope))
+        acotado = deseadas != deseadas_sin_tope
+        if not acotado:
+            _exigir(Fraction(actuales * uso, deseadas) <= objetivo, "hpa: con las réplicas deseadas el uso previsto supera el objetivo")
+            _exigir(deseadas == 1 or Fraction(actuales * uso, deseadas - 1) > objetivo, "hpa: con una réplica menos también se cumpliría el objetivo")
+        instruccion = t(
+            idioma,
+            f"Un HorizontalPodAutoscaler apunta a un {objetivo} % de uso medio de CPU, con minReplicas = {minimo} y maxReplicas = {maximo}. El Deployment tiene {actuales} réplicas y el uso medio actual es del {uso} %. "
+            "¿Cuántas réplicas pedirá el HPA (deseadas = ⌈actuales × uso/objetivo⌉, acotadas a los límites)?",
+            f"A HorizontalPodAutoscaler targets {objetivo} % average CPU utilization, with minReplicas = {minimo} and maxReplicas = {maximo}. The Deployment has {actuales} replicas and the current average utilization is {uso} %. "
+            "How many replicas will the HPA request (desired = ⌈current × utilization/target⌉, clamped to the limits)?",
+        )
+        lineas = [
+            t(idioma, f"Cociente: {actuales} × {uso}/{objetivo} = {_num(bruto)}.", f"Ratio: {actuales} × {uso}/{objetivo} = {_num(bruto)}."),
+            t(idioma, f"Redondeo hacia arriba: ⌈{_num(bruto)}⌉ = {deseadas_sin_tope}.", f"Round up: ⌈{_num(bruto)}⌉ = {deseadas_sin_tope}."),
+            t(
+                idioma,
+                f"Límites [{minimo}, {maximo}]: " + (f"{deseadas_sin_tope} queda fuera, así que se acota a {deseadas}." if acotado else f"{deseadas_sin_tope} está dentro, se mantiene."),
+                f"Limits [{minimo}, {maximo}]: " + (f"{deseadas_sin_tope} falls outside, so it is clamped to {deseadas}." if acotado else f"{deseadas_sin_tope} is within range, it stays."),
+            ),
+        ]
+        previsto = Fraction(actuales * uso, deseadas)
+        comprobacion = t(
+            idioma,
+            f"con {deseadas} réplicas el uso medio previsto sería {actuales} × {uso}/{deseadas} = {redondear(previsto, 1)} %"
+            + (", dentro del objetivo; con una menos lo superaría." if not acotado else f"; el tope manda aunque quede {'por encima' if previsto > objetivo else 'por debajo'} del objetivo."),
+            f"with {deseadas} replicas the expected average utilization would be {actuales} × {uso}/{deseadas} = {redondear(previsto, 1)} %"
+            + (", within target; one fewer would exceed it." if not acotado else f"; the limit wins even though it stays {'above' if previsto > objetivo else 'below'} the target."),
+        )
+        respuesta = str(deseadas)
+    elif modo == "rolling_update":
+        replicas = rng.randint(3, 20)
+        surge = rng.choice((10, 20, 25, 33, 50))
+        indisponibles = rng.choice((0, 10, 20, 25, 33, 50))
+        max_pods = replicas + math.ceil(Fraction(replicas * surge, 100))
+        min_listos = replicas - math.floor(Fraction(replicas * indisponibles, 100))
+        preguntar_max = rng.random() < 0.5
+        _exigir(max_pods - replicas == -(-replicas * surge // 100), "rolling: el redondeo de maxSurge discrepa")
+        _exigir(replicas - min_listos == replicas * indisponibles // 100, "rolling: el redondeo de maxUnavailable discrepa")
+        instruccion = t(
+            idioma,
+            f"Un Deployment con {replicas} réplicas usa una estrategia RollingUpdate con maxSurge = {surge} % y maxUnavailable = {indisponibles} % (los porcentajes se aplican sobre las réplicas deseadas; maxSurge se redondea hacia arriba y maxUnavailable hacia abajo). "
+            + ("¿Cuántos pods puede haber como máximo durante el despliegue?" if preguntar_max else "¿Cuántos pods deben estar disponibles como mínimo en todo momento durante el despliegue?"),
+            f"A Deployment with {replicas} replicas uses a RollingUpdate strategy with maxSurge = {surge} % and maxUnavailable = {indisponibles} % (percentages apply to the desired replicas; maxSurge rounds up and maxUnavailable rounds down). "
+            + ("What is the maximum number of pods that can exist during the rollout?" if preguntar_max else "What is the minimum number of pods that must be available at all times during the rollout?"),
+        )
+        lineas = [
+            t(idioma, f"maxSurge: ⌈{replicas} × {surge} %⌉ = ⌈{_num(Fraction(replicas * surge, 100))}⌉ = {max_pods - replicas} pods extra → máximo {replicas} + {max_pods - replicas} = {max_pods}.", f"maxSurge: ⌈{replicas} × {surge} %⌉ = ⌈{_num(Fraction(replicas * surge, 100))}⌉ = {max_pods - replicas} extra pods → maximum {replicas} + {max_pods - replicas} = {max_pods}."),
+            t(idioma, f"maxUnavailable: ⌊{replicas} × {indisponibles} %⌋ = ⌊{_num(Fraction(replicas * indisponibles, 100))}⌋ = {replicas - min_listos} → mínimo disponible {replicas} − {replicas - min_listos} = {min_listos}.", f"maxUnavailable: ⌊{replicas} × {indisponibles} %⌋ = ⌊{_num(Fraction(replicas * indisponibles, 100))}⌋ = {replicas - min_listos} → minimum available {replicas} − {replicas - min_listos} = {min_listos}."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"el despliegue oscila entre {min_listos} pods listos y {max_pods} pods totales; si ambos valores se redondearan a 0, el despliegue no podría avanzar, y aquí {'maxSurge' if max_pods > replicas else 'maxUnavailable'} lo permite.",
+            f"the rollout moves between {min_listos} ready pods and {max_pods} total pods; if both rounded to 0 the rollout could not progress, and here {'maxSurge' if max_pods > replicas else 'maxUnavailable'} allows it.",
+        )
+        respuesta = str(max_pods if preguntar_max else min_listos)
+    elif modo == "cpu_total":
+        replicas = rng.randint(2, 12)
+        contenedores = [rng.choice((50, 100, 150, 200, 250, 300, 500, 750, 1000)) for _ in range(rng.randint(1, 3))]
+        por_pod = sum(contenedores)
+        total = replicas * por_pod
+        cores = Fraction(total, 1000)
+        respuesta = redondeo_seguro(cores, 3)
+        if respuesta is None:
+            return None
+        _exigir(sum(replicas * c for c in contenedores) == total, "k8s: la suma de CPU por contenedor discrepa")
+        detalle = ", ".join(f"{c}m" for c in contenedores)
+        instruccion = t(
+            idioma,
+            f"Cada pod de un Deployment tiene {len(contenedores)} contenedor(es) con requests de CPU de {detalle}, y el Deployment tiene {replicas} réplicas. "
+            "¿Cuántos núcleos de CPU reserva en total (1 núcleo = 1000m)? Responde en núcleos con hasta tres decimales.",
+            f"Each pod of a Deployment has {len(contenedores)} container(s) with CPU requests of {detalle}, and the Deployment has {replicas} replicas. "
+            "How many CPU cores does it reserve in total (1 core = 1000m)? Answer in cores with up to three decimals.",
+        )
+        lineas = [
+            t(idioma, f"Por pod: {' + '.join(f'{c}m' for c in contenedores)} = {por_pod}m.", f"Per pod: {' + '.join(f'{c}m' for c in contenedores)} = {por_pod}m.")
+            if len(contenedores) > 1
+            else t(idioma, f"Por pod: {por_pod}m (un solo contenedor).", f"Per pod: {por_pod}m (a single container)."),
+            t(idioma, f"Total: {replicas} × {por_pod}m = {total}m.", f"Total: {replicas} × {por_pod}m = {total}m."),
+            t(idioma, f"En núcleos: {total}/1000 = {respuesta}.", f"In cores: {total}/1000 = {respuesta}."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"sumando por contenedor en todas las réplicas: {' + '.join(f'{replicas}×{c}' for c in contenedores)} = {total}m, el mismo total.",
+            f"adding per container across all replicas: {' + '.join(f'{replicas}×{c}' for c in contenedores)} = {total}m, the same total.",
+        )
+    else:
+        replicas = rng.randint(3, 20)
+        por_porcentaje = rng.random() < 0.5
+        if por_porcentaje:
+            minimo_pct = rng.choice((50, 60, 70, 75, 80, 90))
+            min_disponibles = math.ceil(Fraction(replicas * minimo_pct, 100))
+            texto_min = f"minAvailable = {minimo_pct} %"
+        else:
+            min_disponibles = rng.randint(1, replicas - 1)
+            texto_min = f"minAvailable = {min_disponibles}"
+        evictables = replicas - min_disponibles
+        if evictables < 1:
+            return None
+        _exigir(replicas - evictables >= min_disponibles > replicas - evictables - 1, "pdb: el número de desalojables no respeta minAvailable")
+        instruccion = t(
+            idioma,
+            f"Un PodDisruptionBudget con {texto_min} protege un Deployment de {replicas} réplicas, todas listas. ¿Cuántos pods puede desalojar a la vez una operación voluntaria "
+            "(por ejemplo, vaciar nodos con drain) sin violar el presupuesto?" + (" Los porcentajes se redondean hacia arriba." if por_porcentaje else ""),
+            f"A PodDisruptionBudget with {texto_min} protects a Deployment of {replicas} replicas, all ready. How many pods can a voluntary operation "
+            "(for example, draining nodes) evict at the same time without violating the budget?" + (" Percentages round up." if por_porcentaje else ""),
+        )
+        lineas = []
+        if por_porcentaje:
+            lineas.append(t(idioma, f"minAvailable en pods: ⌈{replicas} × {minimo_pct} %⌉ = ⌈{_num(Fraction(replicas * minimo_pct, 100))}⌉ = {min_disponibles}.", f"minAvailable in pods: ⌈{replicas} × {minimo_pct} %⌉ = ⌈{_num(Fraction(replicas * minimo_pct, 100))}⌉ = {min_disponibles}."))
+        lineas.append(t(idioma, f"Desalojables: {replicas} − {min_disponibles} = {evictables} (disruptionsAllowed).", f"Evictable: {replicas} − {min_disponibles} = {evictables} (disruptionsAllowed)."))
+        comprobacion = t(
+            idioma,
+            f"tras desalojar {evictables} quedan {replicas - evictables} ≥ {min_disponibles} pods disponibles; desalojar {evictables + 1} dejaría {replicas - evictables - 1}, por debajo del mínimo.",
+            f"after evicting {evictables}, {replicas - evictables} ≥ {min_disponibles} pods remain available; evicting {evictables + 1} would leave {replicas - evictables - 1}, below the minimum.",
+        )
+        respuesta = str(evictables)
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "kubernetes_recursos")
+
+
+# --- 77. Vector dinámico (crecimiento amortizado) ---------------------------------------------------
+
+
+def _simular_vector(n: int, inicial: int, factor_texto: str) -> tuple[list[int], int]:
+    """Capacidades alcanzadas al añadir n elementos uno a uno y total de elementos copiados en las realocaciones."""
+    capacidades = [inicial]
+    copiados = 0
+    tamano = 0
+    for _ in range(n):
+        if tamano == capacidades[-1]:
+            copiados += tamano
+            nueva = capacidades[-1] * 2 if factor_texto == "2" else capacidades[-1] + capacidades[-1] // 2
+            capacidades.append(max(nueva, capacidades[-1] + 1))
+        tamano += 1
+    return capacidades, copiados
+
+
+def vector_dinamico(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("realocaciones", "copias", "capacidad_final", "desperdicio", "amortizado"))
+    factor_texto = rng.choice(("2", "2", "1.5"))
+    inicial = rng.choice((1, 2, 4, 8, 16)) if factor_texto == "2" else rng.choice((4, 8, 10, 16))
+    n = rng.randint(inicial + 1, 5000)
+    capacidades, copiados = _simular_vector(n, inicial, factor_texto)
+    realocaciones = len(capacidades) - 1
+    if realocaciones < 3:
+        return None
+    if factor_texto == "2":
+        # Segundo camino: fórmula cerrada para el factor 2.
+        k = 0
+        while inicial * 2**k < n:
+            k += 1
+        _exigir(k == realocaciones, "vector: el número de duplicaciones por fórmula discrepa de la simulación")
+        _exigir(copiados == inicial * (2**k - 1), "vector: las copias por fórmula discrepan de la simulación")
+    else:
+        # Segundo camino: recorrer capacidades sin simular elemento a elemento.
+        cap, saltos, copias_alt = inicial, 0, 0
+        while cap < n:
+            copias_alt += cap
+            cap += cap // 2
+            saltos += 1
+        _exigir(saltos == realocaciones and copias_alt == copiados, "vector: el recorrido por capacidades discrepa de la simulación")
+    regla = t(
+        idioma,
+        f"Un vector dinámico empieza con capacidad {inicial} y, cuando está lleno y se añade otro elemento, reserva un bloque nuevo de capacidad "
+        + ("doble" if factor_texto == "2" else "igual a la actual más la mitad (redondeando hacia abajo)")
+        + f" y copia todos los elementos existentes. Se añaden {n} elementos uno a uno.",
+        f"A dynamic array starts with capacity {inicial} and, when it is full and another element is appended, allocates a new block with "
+        + ("double the capacity" if factor_texto == "2" else "capacity equal to the current one plus half of it (rounding down)")
+        + f" and copies all existing elements. {n} elements are appended one at a time.",
+    )
+    secuencia = " → ".join(map(str, capacidades))
+    linea_secuencia = t(
+        idioma,
+        f"Capacidades sucesivas (se amplía al intentar añadir el elemento capacidad + 1): {secuencia}; {realocaciones} realocaciones hasta que la capacidad alcanza o supera {n}.",
+        f"Successive capacities (growth happens when appending element capacity + 1): {secuencia}; {realocaciones} reallocations until the capacity reaches or exceeds {n}.",
+    )
+    linea_copias = t(
+        idioma,
+        f"En cada realocación se copian los elementos que había (la capacidad anterior, que estaba llena): {' + '.join(map(str, capacidades[:-1]))} = {copiados}.",
+        f"Each reallocation copies the elements present (the previous capacity, which was full): {' + '.join(map(str, capacidades[:-1]))} = {copiados}.",
+    )
+    if modo == "realocaciones":
+        pregunta = t(idioma, "¿Cuántas realocaciones se producen en total?", "How many reallocations happen in total?")
+        lineas = [linea_secuencia]
+        comprobacion = t(
+            idioma,
+            f"la capacidad anterior a la última, {capacidades[-2]}, es menor que {n}, y la final, {capacidades[-1]}, es ≥ {n}: ni una realocación más ni una menos.",
+            f"the second-to-last capacity, {capacidades[-2]}, is below {n}, and the final one, {capacidades[-1]}, is ≥ {n}: not one reallocation more or less.",
+        )
+        respuesta = str(realocaciones)
+    elif modo == "copias":
+        pregunta = t(idioma, "¿Cuántos elementos se copian en total a lo largo de todas las realocaciones?", "How many elements are copied in total across all reallocations?")
+        lineas = [linea_secuencia, linea_copias]
+        comprobacion = t(
+            idioma,
+            (f"con factor 2 la suma es geométrica: {inicial} × (2^{realocaciones} − 1) = {copiados}, menos que {capacidades[-1]}, la capacidad final." if factor_texto == "2" else f"las copias totales ({copiados}) son menos de 3 veces n = {n}: el coste sigue siendo lineal en conjunto."),
+            (f"with factor 2 the sum is geometric: {inicial} × (2^{realocaciones} − 1) = {copiados}, less than {capacidades[-1]}, the final capacity." if factor_texto == "2" else f"total copies ({copiados}) are below 3 × n = {n}: the overall cost stays linear."),
+        )
+        if factor_texto == "1.5":
+            _exigir(copiados < 3 * n, "vector: las copias con factor 1.5 superan 3n")
+        respuesta = str(copiados)
+    elif modo == "capacidad_final":
+        pregunta = t(idioma, "¿Cuál es la capacidad reservada al terminar?", "What is the reserved capacity at the end?")
+        lineas = [linea_secuencia]
+        comprobacion = t(
+            idioma,
+            f"{capacidades[-1]} ≥ {n} elementos almacenados y la capacidad anterior ({capacidades[-2]}) no bastaba.",
+            f"{capacidades[-1]} ≥ {n} stored elements and the previous capacity ({capacidades[-2]}) was not enough.",
+        )
+        respuesta = str(capacidades[-1])
+    elif modo == "desperdicio":
+        pregunta = t(idioma, "¿Cuántas posiciones reservadas quedan sin usar al terminar?", "How many reserved slots remain unused at the end?")
+        lineas = [linea_secuencia, t(idioma, f"Sin usar: {capacidades[-1]} − {n} = {capacidades[-1] - n}.", f"Unused: {capacidades[-1]} − {n} = {capacidades[-1] - n}.")]
+        comprobacion = t(
+            idioma,
+            f"el desperdicio es el {redondear(Fraction((capacidades[-1] - n) * 100, capacidades[-1]), 1)} % de la capacidad, por debajo del máximo posible ({'50' if factor_texto == '2' else '33.3'} %) para este factor.",
+            f"the waste is {redondear(Fraction((capacidades[-1] - n) * 100, capacidades[-1]), 1)} % of the capacity, below the maximum possible ({'50' if factor_texto == '2' else '33.3'} %) for this factor.",
+        )
+        respuesta = str(capacidades[-1] - n)
+    else:
+        media = Fraction(copiados, n)
+        respuesta = redondeo_seguro(media, 3)
+        if respuesta is None:
+            return None
+        pregunta = t(idioma, "¿Cuántas copias se hacen de media por elemento añadido (coste amortizado de las realocaciones)? Redondea a tres decimales.", "How many copies are made on average per appended element (amortized reallocation cost)? Round to three decimals.")
+        lineas = [linea_secuencia, linea_copias, t(idioma, f"Media: {copiados}/{n} = {_redondeado(media, respuesta)}.", f"Average: {copiados}/{n} = {_redondeado(media, respuesta)}.")]
+        comprobacion = t(
+            idioma,
+            f"está por debajo de {'2' if factor_texto == '2' else '3'}, la cota del coste amortizado para este factor (suma geométrica de las copias), aunque la última realocación copie {capacidades[-2]} elementos de golpe.",
+            f"it stays below {'2' if factor_texto == '2' else '3'}, the amortized cost bound for this factor (geometric sum of the copies), even though the last reallocation copies {capacidades[-2]} elements at once.",
+        )
+        _exigir(media < (2 if factor_texto == "2" else 3), "vector: el coste amortizado supera su cota")
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(f"{regla} {pregunta}", pasos, respuesta, "vector_dinamico")
+
+
+# --- 78. Ensamblador: traza de bucles en una ISA mínima ---------------------------------------------
+#
+# ISA de juguete: registros r0..r3 de 32 bits sin signo con aritmética exacta (los valores se mantienen
+# pequeños), `mov`, `add`, `sub`, `shr`, `cmp`/`jg` y `jnz`. La semántica se describe en el enunciado.
+
+DESCRIPCION_ISA = {
+    "es": (
+        "Semántica: `mov rX, v` copia v (registro o constante) en rX; `add`/`sub rX, v` suma o resta v a rX; `shr rX, 1` desplaza rX "
+        "un bit a la derecha (división entera por 2); `jnz rX, etiqueta` salta si rX ≠ 0; `cmp rX, v` seguido de `jg etiqueta` salta si rX > v. "
+        "Los registros empiezan en 0 y el programa termina al llegar a `halt`."
+    ),
+    "en": (
+        "Semantics: `mov rX, v` copies v (register or constant) into rX; `add`/`sub rX, v` adds or subtracts v to rX; `shr rX, 1` shifts rX "
+        "one bit to the right (integer division by 2); `jnz rX, label` jumps if rX ≠ 0; `cmp rX, v` followed by `jg label` jumps if rX > v. "
+        "Registers start at 0 and the program ends when it reaches `halt`."
+    ),
+}
+
+
+def _ejecutar_asm(programa: list[str]) -> tuple[dict[str, int], int]:
+    """Ejecuta el programa y devuelve los registros finales y cuántas veces se tomó un salto."""
+    etiquetas = {linea[:-1]: i for i, linea in enumerate(programa) if linea.endswith(":")}
+    registros = {f"r{i}": 0 for i in range(4)}
+    saltos = 0
+    pc = 0
+    bandera_mayor = False
+    pasos = 0
+
+    def valor(operando: str) -> int:
+        return registros[operando] if operando in registros else int(operando)
+
+    while True:
+        pasos += 1
+        _exigir(pasos < 200_000, "asm: el programa no termina")
+        linea = programa[pc]
+        if linea.endswith(":"):
+            pc += 1
+            continue
+        op, *args = linea.replace(",", " ").split()
+        if op == "halt":
+            return registros, saltos
+        if op == "mov":
+            registros[args[0]] = valor(args[1])
+        elif op == "add":
+            registros[args[0]] += valor(args[1])
+        elif op == "sub":
+            registros[args[0]] -= valor(args[1])
+        elif op == "shr":
+            registros[args[0]] >>= 1
+        elif op == "cmp":
+            bandera_mayor = registros[args[0]] > valor(args[1])
+        elif op == "jnz":
+            if registros[args[0]] != 0:
+                saltos += 1
+                pc = etiquetas[args[1]]
+                continue
+        elif op == "jg":
+            if bandera_mayor:
+                saltos += 1
+                pc = etiquetas[args[0]]
+                continue
+        else:
+            raise GeneracionIncoherente(f"asm: instrucción desconocida {op}")
+        pc += 1
+
+
+def ensamblador(rng: random.Random, idioma: str) -> Problema | None:
+    plantilla = rng.choice(("suma", "cuenta_atras", "duplicar", "bits", "producto", "fibonacci"))
+    if plantilla == "suma":
+        n = rng.randint(5, 60)
+        programa = ["mov r0, 0", f"mov r1, {n}", "bucle:", "add r0, r1", "sub r1, 1", "jnz r1, bucle", "halt"]
+        esperado = {"r0": n * (n + 1) // 2, "saltos": n - 1}
+        registro = "r0"
+        explicacion = t(
+            idioma,
+            f"Cada vuelta suma r1 a r0 y decrementa r1; r1 recorre {n}, {n - 1}, …, 1, así que r0 acumula {n} + {n - 1} + … + 1 = {n}·{n + 1}/2 = {esperado['r0']}. "
+            f"El salto se toma mientras r1 ≠ 0 tras decrementar: {n - 1} veces (la última vuelta deja r1 = 0 y cae a `halt`).",
+            f"Each iteration adds r1 to r0 and decrements r1; r1 runs through {n}, {n - 1}, …, 1, so r0 accumulates {n} + {n - 1} + … + 1 = {n}·{n + 1}/2 = {esperado['r0']}. "
+            f"The jump is taken while r1 ≠ 0 after decrementing: {n - 1} times (the last iteration leaves r1 = 0 and falls through to `halt`).",
+        )
+    elif plantilla == "cuenta_atras":
+        paso = rng.randint(2, 9)
+        n = rng.randint(paso * 3 + 1, 200)
+        if n % paso == 0:
+            return None
+        programa = [f"mov r1, {n}", "bucle:", f"sub r1, {paso}", "cmp r1, 0", "jg bucle", "halt"]
+        vueltas = -(-n // paso)
+        esperado = {"r1": n - paso * vueltas, "saltos": vueltas - 1}
+        registro = "r1"
+        explicacion = t(
+            idioma,
+            f"r1 baja de {paso} en {paso} desde {n} y el bucle sigue mientras r1 > 0: tras k restas vale {n} − {paso}k. Sigue siendo positivo para k < {n}/{paso} = {_num(Fraction(n, paso))}, "
+            f"así que se ejecutan ⌈{n}/{paso}⌉ = {vueltas} restas y el valor final es {n} − {paso}·{vueltas} = {esperado['r1']} (negativo: no hay comprobación antes de restar). "
+            f"El salto se toma {vueltas - 1} veces.",
+            f"r1 goes down by {paso} from {n} and the loop continues while r1 > 0: after k subtractions it holds {n} − {paso}k. It stays positive for k < {n}/{paso} = {_num(Fraction(n, paso))}, "
+            f"so ⌈{n}/{paso}⌉ = {vueltas} subtractions run and the final value is {n} − {paso}·{vueltas} = {esperado['r1']} (negative: there is no check before subtracting). "
+            f"The jump is taken {vueltas - 1} times.",
+        )
+    elif plantilla == "duplicar":
+        k = rng.randint(3, 20)
+        programa = ["mov r0, 1", f"mov r1, {k}", "bucle:", "add r0, r0", "sub r1, 1", "jnz r1, bucle", "halt"]
+        esperado = {"r0": 2**k, "saltos": k - 1}
+        registro = "r0"
+        explicacion = t(
+            idioma,
+            f"`add r0, r0` duplica r0 en cada vuelta y el bucle da {k} vueltas (r1 baja de {k} a 0), así que r0 = 2^{k} = {esperado['r0']}. El salto se toma {k - 1} veces.",
+            f"`add r0, r0` doubles r0 every iteration and the loop runs {k} times (r1 goes from {k} down to 0), so r0 = 2^{k} = {esperado['r0']}. The jump is taken {k - 1} times.",
+        )
+    elif plantilla == "bits":
+        n = rng.randint(17, 5000)
+        programa = [f"mov r0, {n}", "mov r2, 0", "bucle:", "shr r0, 1", "add r2, 1", "jnz r0, bucle", "halt"]
+        esperado = {"r2": n.bit_length(), "saltos": n.bit_length() - 1}
+        registro = "r2"
+        explicacion = t(
+            idioma,
+            f"Cada vuelta divide r0 entre 2 (descarta un bit) y cuenta en r2; el bucle acaba cuando r0 llega a 0, es decir, tras tantos desplazamientos como bits tiene {n}: "
+            f"{n} = {_binario(n, n.bit_length())} en binario tiene {n.bit_length()} bits, así que r2 = {esperado['r2']} (equivale a ⌊log₂ {n}⌋ + 1). El salto se toma {esperado['saltos']} veces.",
+            f"Each iteration halves r0 (dropping one bit) and counts in r2; the loop ends when r0 reaches 0, that is, after as many shifts as {n} has bits: "
+            f"{n} = {_binario(n, n.bit_length())} in binary has {n.bit_length()} bits, so r2 = {esperado['r2']} (equal to ⌊log₂ {n}⌋ + 1). The jump is taken {esperado['saltos']} times.",
+        )
+    elif plantilla == "producto":
+        a, b = rng.randint(3, 40), rng.randint(3, 25)
+        programa = ["mov r0, 0", f"mov r1, {a}", f"mov r2, {b}", "bucle:", "add r0, r1", "sub r2, 1", "jnz r2, bucle", "halt"]
+        esperado = {"r0": a * b, "saltos": b - 1}
+        registro = "r0"
+        explicacion = t(
+            idioma,
+            f"El bucle suma r1 = {a} a r0 una vez por vuelta y da {b} vueltas (r2 cuenta de {b} a 0): r0 = {a} × {b} = {a * b}, la multiplicación por sumas repetidas. El salto se toma {b - 1} veces.",
+            f"The loop adds r1 = {a} to r0 once per iteration and runs {b} times (r2 counts from {b} down to 0): r0 = {a} × {b} = {a * b}, multiplication by repeated addition. The jump is taken {b - 1} times.",
+        )
+    else:
+        n = rng.randint(4, 25)
+        programa = ["mov r0, 0", "mov r1, 1", f"mov r2, {n}", "bucle:", "mov r3, r1", "add r1, r0", "mov r0, r3", "sub r2, 1", "jnz r2, bucle", "halt"]
+        fib = [0, 1]
+        for _ in range(n):
+            fib.append(fib[-1] + fib[-2])
+        esperado = {"r0": fib[n], "r1": fib[n + 1], "saltos": n - 1}
+        registro = rng.choice(("r0", "r1"))
+        explicacion = t(
+            idioma,
+            f"Cada vuelta hace (r0, r1) ← (r1, r0 + r1): es la recurrencia de Fibonacci. Partiendo de (0, 1), tras k vueltas r0 = F(k) y r1 = F(k+1). "
+            f"Con {n} vueltas: r0 = F({n}) = {fib[n]} y r1 = F({n + 1}) = {fib[n + 1]}. El salto se toma {n - 1} veces.",
+            f"Each iteration does (r0, r1) ← (r1, r0 + r1): the Fibonacci recurrence. Starting from (0, 1), after k iterations r0 = F(k) and r1 = F(k+1). "
+            f"With {n} iterations: r0 = F({n}) = {fib[n]} and r1 = F({n + 1}) = {fib[n + 1]}. The jump is taken {n - 1} times.",
+        )
+    registros, saltos = _ejecutar_asm(programa)
+    for nombre, valor_esperado in esperado.items():
+        real = saltos if nombre == "saltos" else registros[nombre]
+        _exigir(real == valor_esperado, f"asm {plantilla}: {nombre} simulado {real} ≠ previsto {valor_esperado}")
+    preguntar_saltos = rng.random() < 0.3
+    respuesta = str(saltos if preguntar_saltos else registros[registro])
+    pregunta = t(
+        idioma,
+        "¿Cuántas veces se toma el salto condicional?" if preguntar_saltos else f"¿Qué valor tiene {registro} al llegar a `halt`?",
+        "How many times is the conditional jump taken?" if preguntar_saltos else f"What is the value of {registro} when `halt` is reached?",
+    )
+    codigo = "\n".join(("    " + linea if not linea.endswith(":") else linea) for linea in programa)
+    instruccion = f"{DESCRIPCION_ISA[idioma]}\n\n{_bloque(codigo, 'asm')}\n\n{pregunta}"
+    primeras = []
+    registros_traza = {f"r{i}": 0 for i in range(4)}
+    # Traza de las dos primeras vueltas para los pasos (misma semántica, limitada).
+    pc, vueltas, etiquetas = 0, 0, {linea[:-1]: i for i, linea in enumerate(programa) if linea.endswith(":")}
+    bandera = False
+    while vueltas < 2:
+        linea = programa[pc]
+        if linea.endswith(":"):
+            pc += 1
+            continue
+        op, *args = linea.replace(",", " ").split()
+        if op == "halt":
+            break
+        if op in ("jnz", "jg"):
+            salta = registros_traza[args[0]] != 0 if op == "jnz" else bandera
+            if salta:
+                vueltas += 1
+                estado = ", ".join(f"{r} = {v}" for r, v in registros_traza.items() if v or r == registro)
+                primeras.append(t(idioma, f"Fin de la vuelta {vueltas}: {estado}.", f"End of iteration {vueltas}: {estado}."))
+                pc = etiquetas[args[-1]]
+                continue
+            break
+        val = (lambda o: registros_traza[o] if o in registros_traza else int(o))(args[1]) if len(args) > 1 else 0
+        if op == "mov":
+            registros_traza[args[0]] = val
+        elif op == "add":
+            registros_traza[args[0]] += val
+        elif op == "sub":
+            registros_traza[args[0]] -= val
+        elif op == "shr":
+            registros_traza[args[0]] >>= 1
+        elif op == "cmp":
+            bandera = registros_traza[args[0]] > val
+        pc += 1
+    lineas = [explicacion] + primeras
+    comprobacion = t(
+        idioma,
+        f"simulando instrucción a instrucción hasta `halt`: {', '.join(f'{r} = {v}' for r, v in registros.items())}; saltos tomados: {saltos}.",
+        f"simulating instruction by instruction until `halt`: {', '.join(f'{r} = {v}' for r, v in registros.items())}; jumps taken: {saltos}.",
+    )
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "ensamblador")
+
+
+# --- 79. Códigos detectores y correctores de errores -------------------------------------------------
+
+
+def _hamming74_codificar(datos: str) -> str:
+    """Hamming(7,4) con paridad par; posiciones 1..7, paridades en 1, 2 y 4; datos en 3, 5, 6, 7."""
+    d = [int(b) for b in datos]
+    palabra = [0] * 8  # índice 1..7
+    palabra[3], palabra[5], palabra[6], palabra[7] = d
+    palabra[1] = palabra[3] ^ palabra[5] ^ palabra[7]
+    palabra[2] = palabra[3] ^ palabra[6] ^ palabra[7]
+    palabra[4] = palabra[5] ^ palabra[6] ^ palabra[7]
+    return "".join(str(b) for b in palabra[1:])
+
+
+def _sindrome74(palabra: str) -> int:
+    bits = [0] + [int(b) for b in palabra]
+    s1 = bits[1] ^ bits[3] ^ bits[5] ^ bits[7]
+    s2 = bits[2] ^ bits[3] ^ bits[6] ^ bits[7]
+    s4 = bits[4] ^ bits[5] ^ bits[6] ^ bits[7]
+    return s1 + 2 * s2 + 4 * s4
+
+
+def codigos_error(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("distancia", "capacidad", "paridad", "hamming_codificar", "hamming_corregir"))
+    if modo == "distancia":
+        longitud = rng.choice((8, 10, 12))
+        a = rng.getrandbits(longitud)
+        b = rng.getrandbits(longitud)
+        if a == b:
+            return None
+        distancia = (a ^ b).bit_count()
+        por_comparacion = sum(1 for x, y in zip(_binario(a, longitud), _binario(b, longitud)) if x != y)
+        _exigir(distancia == por_comparacion, "hamming: popcount del XOR y comparación bit a bit discrepan")
+        posiciones = [i + 1 for i, (x, y) in enumerate(zip(_binario(a, longitud), _binario(b, longitud))) if x != y]
+        instruccion = t(
+            idioma,
+            f"¿Cuál es la distancia de Hamming entre las palabras binarias {_binario(a, longitud)} y {_binario(b, longitud)}?",
+            f"What is the Hamming distance between the binary words {_binario(a, longitud)} and {_binario(b, longitud)}?",
+        )
+        lineas = [
+            t(idioma, "La distancia de Hamming es el número de posiciones en que difieren.", "The Hamming distance is the number of positions where they differ."),
+            t(idioma, f"XOR de ambas: {_binario(a ^ b, longitud)}; cada 1 marca una diferencia.", f"XOR of both: {_binario(a ^ b, longitud)}; each 1 marks a difference."),
+            t(idioma, f"Unos en el XOR: {distancia} (posiciones {', '.join(map(str, posiciones))}, contando desde la izquierda).", f"Ones in the XOR: {distancia} (positions {', '.join(map(str, posiciones))}, counting from the left)."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"comparando columna a columna se encuentran las mismas {por_comparacion} diferencias; las otras {longitud - distancia} posiciones coinciden.",
+            f"comparing column by column finds the same {por_comparacion} differences; the other {longitud - distancia} positions match.",
+        )
+        respuesta = str(distancia)
+    elif modo == "capacidad":
+        d = rng.randint(3, 9)
+        detecta, corrige = d - 1, (d - 1) // 2
+        _exigir(2 * corrige + 1 <= d and 2 * (corrige + 1) + 1 > d, "códigos: la capacidad de corrección no es la máxima")
+        pedir_correccion = rng.random() < 0.6
+        instruccion = t(
+            idioma,
+            f"Un código de bloque tiene distancia mínima {d} entre palabras válidas. ¿Cuántos errores de bit por palabra puede {'corregir' if pedir_correccion else 'detectar'} con garantía?",
+            f"A block code has minimum distance {d} between valid codewords. How many bit errors per word can it {'correct' if pedir_correccion else 'detect'} with certainty?",
+        )
+        lineas = [
+            t(idioma, f"Detección: {d - 1} errores no pueden convertir una palabra válida en otra válida (haría falta cambiar al menos {d} bits), así que detecta hasta d − 1 = {detecta}.", f"Detection: {d - 1} errors cannot turn a valid word into another valid one (at least {d} bits would have to change), so it detects up to d − 1 = {detecta}."),
+            t(idioma, f"Corrección: las esferas de radio t alrededor de las palabras válidas no deben solaparse, 2t + 1 ≤ d, luego t = ⌊(d − 1)/2⌋ = ⌊{d - 1}/2⌋ = {corrige}.", f"Correction: the radius-t spheres around valid words must not overlap, 2t + 1 ≤ d, hence t = ⌊(d − 1)/2⌋ = ⌊{d - 1}/2⌋ = {corrige}."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"con t = {corrige + 1} errores, 2·{corrige + 1} + 1 = {2 * corrige + 3} > {d}: una palabra con {corrige + 1} errores podría estar igual de cerca de otra palabra válida.",
+            f"with t = {corrige + 1} errors, 2·{corrige + 1} + 1 = {2 * corrige + 3} > {d}: a word with {corrige + 1} errors could be just as close to another valid word.",
+        )
+        respuesta = str(corrige if pedir_correccion else detecta)
+    elif modo == "paridad":
+        byte = rng.getrandbits(8)
+        unos = byte.bit_count()
+        par = rng.random() < 0.6
+        bit = (unos % 2) if par else 1 - (unos % 2)
+        _exigir((unos + bit) % 2 == (0 if par else 1), "paridad: el bit calculado no deja la paridad pedida")
+        instruccion = t(
+            idioma,
+            f"¿Qué bit de paridad {'par' if par else 'impar'} hay que añadir al byte {_binario(byte, 8)} (0x{byte:02x})?",
+            f"Which {'even' if par else 'odd'} parity bit must be appended to the byte {_binario(byte, 8)} (0x{byte:02x})?",
+        )
+        lineas = [
+            t(idioma, f"Cuento los unos del byte: {unos}.", f"Count the ones in the byte: {unos}."),
+            t(
+                idioma,
+                f"Paridad {'par' if par else 'impar'}: el total de unos (byte + bit) debe ser {'par' if par else 'impar'}; con {unos} unos el bit debe ser {bit}.",
+                f"{'Even' if par else 'Odd'} parity: the total number of ones (byte + bit) must be {'even' if par else 'odd'}; with {unos} ones the bit must be {bit}.",
+            ),
+        ]
+        comprobacion = t(
+            idioma,
+            f"{unos} + {bit} = {unos + bit}, que es {'par' if (unos + bit) % 2 == 0 else 'impar'}, como exige la paridad {'par' if par else 'impar'}.",
+            f"{unos} + {bit} = {unos + bit}, which is {'even' if (unos + bit) % 2 == 0 else 'odd'}, as {'even' if par else 'odd'} parity requires.",
+        )
+        respuesta = str(bit)
+    elif modo == "hamming_codificar":
+        datos = _binario(rng.getrandbits(4), 4)
+        palabra = _hamming74_codificar(datos)
+        _exigir(_sindrome74(palabra) == 0, "hamming74: la palabra codificada tiene síndrome distinto de 0")
+        _exigir(palabra[2] + palabra[4:] == datos, "hamming74: los bits de datos no están en 3, 5, 6, 7")
+        d = datos
+        instruccion = t(
+            idioma,
+            f"Codifica los 4 bits de datos {datos} con Hamming(7,4) de paridad par: los bits de datos van en las posiciones 3, 5, 6 y 7 (en ese orden) y los de paridad en 1, 2 y 4, "
+            "donde p1 cubre las posiciones 3, 5, 7; p2 cubre 3, 6, 7; y p4 cubre 5, 6, 7. Escribe la palabra de 7 bits de la posición 1 a la 7.",
+            f"Encode the 4 data bits {datos} with even-parity Hamming(7,4): data bits go in positions 3, 5, 6 and 7 (in that order) and parity bits in 1, 2 and 4, "
+            "where p1 covers positions 3, 5, 7; p2 covers 3, 6, 7; and p4 covers 5, 6, 7. Write the 7-bit word from position 1 to 7.",
+        )
+        lineas = [
+            t(idioma, f"Coloco los datos: d3 = {d[0]}, d5 = {d[1]}, d6 = {d[2]}, d7 = {d[3]}.", f"Place the data: d3 = {d[0]}, d5 = {d[1]}, d6 = {d[2]}, d7 = {d[3]}."),
+            t(idioma, f"p1 = d3 ⊕ d5 ⊕ d7 = {d[0]} ⊕ {d[1]} ⊕ {d[3]} = {palabra[0]}.", f"p1 = d3 ⊕ d5 ⊕ d7 = {d[0]} ⊕ {d[1]} ⊕ {d[3]} = {palabra[0]}."),
+            t(idioma, f"p2 = d3 ⊕ d6 ⊕ d7 = {d[0]} ⊕ {d[2]} ⊕ {d[3]} = {palabra[1]}.", f"p2 = d3 ⊕ d6 ⊕ d7 = {d[0]} ⊕ {d[2]} ⊕ {d[3]} = {palabra[1]}."),
+            t(idioma, f"p4 = d5 ⊕ d6 ⊕ d7 = {d[1]} ⊕ {d[2]} ⊕ {d[3]} = {palabra[3]}.", f"p4 = d5 ⊕ d6 ⊕ d7 = {d[1]} ⊕ {d[2]} ⊕ {d[3]} = {palabra[3]}."),
+            t(idioma, f"Palabra (posiciones 1-7): p1 p2 d3 p4 d5 d6 d7 = {palabra}.", f"Word (positions 1-7): p1 p2 d3 p4 d5 d6 d7 = {palabra}."),
+        ]
+        comprobacion = t(
+            idioma,
+            "los tres grupos de paridad (1,3,5,7), (2,3,6,7) y (4,5,6,7) tienen un número par de unos, así que el síndrome es 000.",
+            "the three parity groups (1,3,5,7), (2,3,6,7) and (4,5,6,7) each have an even number of ones, so the syndrome is 000.",
+        )
+        respuesta = palabra
+    else:
+        datos = _binario(rng.getrandbits(4), 4)
+        correcta = _hamming74_codificar(datos)
+        posicion = rng.randint(1, 7)
+        bits = list(correcta)
+        bits[posicion - 1] = "1" if bits[posicion - 1] == "0" else "0"
+        recibida = "".join(bits)
+        sindrome = _sindrome74(recibida)
+        _exigir(sindrome == posicion, f"hamming74: el síndrome {sindrome} no señala la posición alterada {posicion}")
+        bits_corregidos = list(recibida)
+        bits_corregidos[sindrome - 1] = "1" if bits_corregidos[sindrome - 1] == "0" else "0"
+        _exigir("".join(bits_corregidos) == correcta, "hamming74: corregir el bit señalado no recupera la palabra original")
+        b = [0] + [int(x) for x in recibida]
+        s1, s2, s4 = b[1] ^ b[3] ^ b[5] ^ b[7], b[2] ^ b[3] ^ b[6] ^ b[7], b[4] ^ b[5] ^ b[6] ^ b[7]
+        instruccion = t(
+            idioma,
+            f"Se recibe la palabra Hamming(7,4) de paridad par {recibida} (posiciones 1 a 7; paridades en 1, 2 y 4 cubriendo {{3,5,7}}, {{3,6,7}} y {{5,6,7}} respectivamente) con exactamente un bit erróneo. "
+            "¿En qué posición está el error?",
+            f"The even-parity Hamming(7,4) word {recibida} is received (positions 1 to 7; parity bits at 1, 2 and 4 covering {{3,5,7}}, {{3,6,7}} and {{5,6,7}} respectively) with exactly one bit in error. "
+            "Which position holds the error?",
+        )
+        lineas = [
+            t(idioma, f"s1 = b1 ⊕ b3 ⊕ b5 ⊕ b7 = {b[1]} ⊕ {b[3]} ⊕ {b[5]} ⊕ {b[7]} = {s1}.", f"s1 = b1 ⊕ b3 ⊕ b5 ⊕ b7 = {b[1]} ⊕ {b[3]} ⊕ {b[5]} ⊕ {b[7]} = {s1}."),
+            t(idioma, f"s2 = b2 ⊕ b3 ⊕ b6 ⊕ b7 = {b[2]} ⊕ {b[3]} ⊕ {b[6]} ⊕ {b[7]} = {s2}.", f"s2 = b2 ⊕ b3 ⊕ b6 ⊕ b7 = {b[2]} ⊕ {b[3]} ⊕ {b[6]} ⊕ {b[7]} = {s2}."),
+            t(idioma, f"s4 = b4 ⊕ b5 ⊕ b6 ⊕ b7 = {b[4]} ⊕ {b[5]} ⊕ {b[6]} ⊕ {b[7]} = {s4}.", f"s4 = b4 ⊕ b5 ⊕ b6 ⊕ b7 = {b[4]} ⊕ {b[5]} ⊕ {b[6]} ⊕ {b[7]} = {s4}."),
+            t(idioma, f"Síndrome = s4 s2 s1 = {s4}{s2}{s1} en binario = {sindrome}: la posición del bit erróneo.", f"Syndrome = s4 s2 s1 = {s4}{s2}{s1} in binary = {sindrome}: the position of the wrong bit."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"invirtiendo el bit {sindrome} queda {correcta}, cuyos tres grupos de paridad son pares (síndrome 000); los datos recuperados son {datos}.",
+            f"flipping bit {sindrome} gives {correcta}, whose three parity groups are even (syndrome 000); the recovered data bits are {datos}.",
+        )
+        respuesta = str(posicion)
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "codigos_error")
+
+
+# --- 80. Colas de mensajes (particiones, consumidores, lag, retención) ---------------------------------
+
+
+def colas_mensajes(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("reparto", "ociosos", "recuperacion", "retencion", "particiones_necesarias"))
+    if modo == "reparto":
+        particiones = rng.randint(5, 48)
+        consumidores = rng.randint(2, particiones - 1)
+        if particiones % consumidores == 0:
+            return None
+        maximo, minimo = -(-particiones // consumidores), particiones // consumidores
+        con_extra = particiones % consumidores
+        # Segundo camino: asignación round-robin real.
+        asignadas = [0] * consumidores
+        for p in range(particiones):
+            asignadas[p % consumidores] += 1
+        _exigir(max(asignadas) == maximo and min(asignadas) == minimo and asignadas.count(maximo) == con_extra, "kafka: el reparto round-robin discrepa")
+        pedir = rng.choice(("maximo", "minimo", "con_extra"))
+        pregunta = {
+            "maximo": t(idioma, "¿Cuántas particiones consume el consumidor más cargado?", "How many partitions does the busiest consumer handle?"),
+            "minimo": t(idioma, "¿Cuántas particiones consume el consumidor menos cargado?", "How many partitions does the least loaded consumer handle?"),
+            "con_extra": t(idioma, "¿Cuántos consumidores reciben una partición más que los demás?", "How many consumers receive one partition more than the others?"),
+        }[pedir]
+        instruccion = t(
+            idioma,
+            f"Un topic tiene {particiones} particiones y un grupo de consumidores con {consumidores} miembros; el asignador reparte las particiones lo más equitativamente posible (cada partición a un solo consumidor). {pregunta}",
+            f"A topic has {particiones} partitions and a consumer group with {consumidores} members; the assignor distributes partitions as evenly as possible (each partition to exactly one consumer). {pregunta}",
+        )
+        lineas = [
+            t(idioma, f"División: {particiones} = {consumidores} × {minimo} + {con_extra}.", f"Division: {particiones} = {consumidores} × {minimo} + {con_extra}."),
+            t(idioma, f"Todos reciben al menos {minimo}; las {con_extra} particiones sobrantes van una a cada uno de {con_extra} consumidores, que quedan con {maximo}.", f"Everyone gets at least {minimo}; the {con_extra} leftover partitions go one each to {con_extra} consumers, who end up with {maximo}."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"{con_extra} × {maximo} + {consumidores - con_extra} × {minimo} = {con_extra * maximo + (consumidores - con_extra) * minimo} = {particiones} particiones, todas asignadas.",
+            f"{con_extra} × {maximo} + {consumidores - con_extra} × {minimo} = {con_extra * maximo + (consumidores - con_extra) * minimo} = {particiones} partitions, all assigned.",
+        )
+        respuesta = str({"maximo": maximo, "minimo": minimo, "con_extra": con_extra}[pedir])
+    elif modo == "ociosos":
+        particiones = rng.randint(2, 24)
+        consumidores = particiones + rng.randint(1, 12)
+        ociosos = consumidores - particiones
+        asignadas = [0] * consumidores
+        for p in range(particiones):
+            asignadas[p % consumidores] += 1
+        _exigir(asignadas.count(0) == ociosos, "kafka: los consumidores sin partición discrepan")
+        instruccion = t(
+            idioma,
+            f"Un topic tiene {particiones} particiones y el grupo de consumidores crece hasta {consumidores} instancias. ¿Cuántas instancias quedan sin ninguna partición asignada (ociosas)?",
+            f"A topic has {particiones} partitions and the consumer group grows to {consumidores} instances. How many instances end up with no partition assigned (idle)?",
+        )
+        lineas = [
+            t(idioma, "Una partición solo puede ser leída por un consumidor del grupo a la vez, así que el paralelismo máximo es el número de particiones.", "A partition can be read by only one consumer of the group at a time, so the maximum parallelism is the number of partitions."),
+            t(idioma, f"Consumidores con trabajo: {particiones}; ociosos: {consumidores} − {particiones} = {ociosos}.", f"Consumers with work: {particiones}; idle: {consumidores} − {particiones} = {ociosos}."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"añadir consumidores por encima de {particiones} no aumenta el caudal; habría que crear más particiones para aprovechar las {ociosos} instancias.",
+            f"adding consumers beyond {particiones} does not increase throughput; more partitions would be needed to use the {ociosos} instances.",
+        )
+        respuesta = str(ociosos)
+    elif modo == "recuperacion":
+        produccion = rng.randint(200, 5000)
+        consumo = produccion + rng.randint(100, 4000)
+        lag = rng.randint(50, 900) * 1000
+        segundos = Fraction(lag, consumo - produccion)
+        respuesta = redondeo_seguro(segundos / 60, 2)
+        if respuesta is None:
+            return None
+        _exigir(lag + produccion * segundos - consumo * segundos == 0, "kafka: el lag no se anula en el tiempo calculado")
+        instruccion = t(
+            idioma,
+            f"Un grupo de consumidores acumula un retraso (lag) de {lag} mensajes. Los productores escriben {produccion} mensajes/s de forma sostenida y el grupo, ya recuperado, procesa como máximo {consumo} mensajes/s. "
+            "¿Cuántos minutos tarda en eliminar el retraso? Redondea a dos decimales.",
+            f"A consumer group has a lag of {lag} messages. Producers write {produccion} messages/s steadily and the group, now healthy, processes at most {consumo} messages/s. "
+            "How many minutes does it take to clear the lag? Round to two decimals.",
+        )
+        lineas = [
+            t(idioma, f"El lag baja a ritmo neto consumo − producción = {consumo} − {produccion} = {consumo - produccion} mensajes/s.", f"The lag shrinks at the net rate consume − produce = {consumo} − {produccion} = {consumo - produccion} messages/s."),
+            t(idioma, f"Tiempo: {lag} / {consumo - produccion} = {_num(segundos)} s = {_redondeado(segundos / 60, respuesta)} min.", f"Time: {lag} / {consumo - produccion} = {_num(segundos)} s = {_redondeado(segundos / 60, respuesta)} min."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"en {_num(segundos)} s llegan {produccion} × {_num(segundos)} = {_num(produccion * segundos)} mensajes nuevos y se procesan {consumo} × {_num(segundos)} = {_num(consumo * segundos)}: la diferencia es exactamente el lag inicial de {lag}.",
+            f"in {_num(segundos)} s, {produccion} × {_num(segundos)} = {_num(produccion * segundos)} new messages arrive and {consumo} × {_num(segundos)} = {_num(consumo * segundos)} are processed: the difference is exactly the initial lag of {lag}.",
+        )
+    elif modo == "retencion":
+        mensajes = rng.randint(50, 4000)
+        tamano = rng.choice((200, 256, 512, 800, 1024, 1500, 2048))
+        dias = rng.choice((1, 3, 7, 14, 30))
+        bytes_dia = mensajes * tamano * 86400
+        total = bytes_dia * dias
+        gb = Fraction(total, 10**9)
+        respuesta = redondeo_seguro(gb, 2)
+        if respuesta is None:
+            return None
+        _exigir(total == mensajes * tamano * 86400 * dias, "kafka: el total de retención no cuadra")
+        plazo = t(idioma, f"{dias} día" if dias == 1 else f"{dias} días", f"{dias} day" if dias == 1 else f"{dias} days")
+        instruccion = t(
+            idioma,
+            f"Un topic recibe de media {mensajes} mensajes/s de {tamano} bytes cada uno (sin compresión ni réplicas) y conserva los datos {plazo}. "
+            "¿Cuántos GB (10⁹ bytes) de disco ocupa como máximo la retención? Redondea a dos decimales.",
+            f"A topic receives on average {mensajes} messages/s of {tamano} bytes each (no compression or replicas) and retains data for {plazo}. "
+            "How many GB (10⁹ bytes) of disk does the retention occupy at most? Round to two decimals.",
+        )
+        lineas = [
+            t(idioma, f"Bytes por segundo: {mensajes} × {tamano} = {mensajes * tamano}.", f"Bytes per second: {mensajes} × {tamano} = {mensajes * tamano}."),
+            t(idioma, f"Por día: {mensajes * tamano} × 86400 = {bytes_dia} bytes.", f"Per day: {mensajes * tamano} × 86400 = {bytes_dia} bytes."),
+            t(idioma, f"Retención de {dias} días: {bytes_dia} × {dias} = {total} bytes = {_redondeado(gb, respuesta)} GB.", f"{dias}-day retention: {bytes_dia} × {dias} = {total} bytes = {_redondeado(gb, respuesta)} GB."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"son {_num(Fraction(total, 2**30))} GiB; con factor de réplica 3 el clúster necesitaría el triple, {_num(gb * 3)} GB.",
+            f"that is {_num(Fraction(total, 2**30))} GiB; with replication factor 3 the cluster would need three times as much, {_num(gb * 3)} GB.",
+        )
+    else:
+        objetivo = rng.randint(20, 400) * 1000
+        por_particion = rng.choice((5000, 8000, 10000, 12000, 15000, 20000, 25000))
+        replicas = rng.choice((1, 2, 3))
+        particiones = -(-objetivo // por_particion)
+        if objetivo % por_particion == 0:
+            return None
+        total = particiones * replicas
+        _exigir((particiones - 1) * por_particion < objetivo <= particiones * por_particion, "kafka: las particiones no acotan el caudal")
+        pedir_total = replicas > 1 and rng.random() < 0.5
+        instruccion = t(
+            idioma,
+            f"Hay que absorber {objetivo} mensajes/s en un topic cuyas particiones admiten como máximo {por_particion} mensajes/s cada una, con factor de réplica {replicas}. "
+            + ("¿Cuántas réplicas de partición (líderes más seguidores) habrá en total en el clúster?" if pedir_total else "¿Cuántas particiones hacen falta como mínimo?"),
+            f"A topic must absorb {objetivo} messages/s and each partition sustains at most {por_particion} messages/s, with replication factor {replicas}. "
+            + ("How many partition replicas (leaders plus followers) will exist in total in the cluster?" if pedir_total else "What is the minimum number of partitions needed?"),
+        )
+        lineas = [
+            t(idioma, f"Particiones: ⌈{objetivo}/{por_particion}⌉ = ⌈{_num(Fraction(objetivo, por_particion))}⌉ = {particiones}.", f"Partitions: ⌈{objetivo}/{por_particion}⌉ = ⌈{_num(Fraction(objetivo, por_particion))}⌉ = {particiones}."),
+        ]
+        if pedir_total:
+            lineas.append(t(idioma, f"Cada partición se replica {replicas} veces: {particiones} × {replicas} = {total} réplicas en total.", f"Each partition is replicated {replicas} times: {particiones} × {replicas} = {total} replicas in total."))
+        comprobacion = t(
+            idioma,
+            f"{particiones} particiones absorben hasta {particiones * por_particion} mensajes/s ≥ {objetivo}, mientras que {particiones - 1} solo llegarían a {(particiones - 1) * por_particion}.",
+            f"{particiones} partitions absorb up to {particiones * por_particion} messages/s ≥ {objetivo}, whereas {particiones - 1} would only reach {(particiones - 1) * por_particion}.",
+        )
+        respuesta = str(total if pedir_total else particiones)
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "colas_mensajes")
+
+
+# --- 81. Precedencia de operadores -------------------------------------------------------------------
+
+PRECEDENCIA_C = {"*": 5, "/": 5, "%": 5, "+": 4, "-": 4, "<<": 3, ">>": 3, "&": 2, "^": 1, "|": 0}
+NOMBRE_OPERADOR = {
+    "es": {"*": "multiplicación", "/": "división entera", "%": "módulo", "+": "suma", "-": "resta", "<<": "desplazamiento a la izquierda", ">>": "desplazamiento a la derecha", "&": "AND", "^": "XOR", "|": "OR"},
+    "en": {"*": "multiplication", "/": "integer division", "%": "modulo", "+": "addition", "-": "subtraction", "<<": "left shift", ">>": "right shift", "&": "AND", "^": "XOR", "|": "OR"},
+}
+
+
+LIMITE_C = 1 << 31  # los valores intermedios se mantienen lejos del desbordamiento de 32 bits
+
+
+def _aplicar(op: str, a: int, b: int) -> int:
+    """Aplica el operador con semántica de C sobre enteros sin signo; ValueError si la instancia no es segura."""
+    if a < 0 or b < 0 or (op in ("/", "%") and b == 0) or (op in ("<<", ">>") and b > 31):
+        raise ValueError("operación fuera del dominio seguro")
+    if op == "*":
+        resultado = a * b
+    elif op == "/":
+        resultado = a // b
+    elif op == "%":
+        resultado = a % b
+    elif op == "+":
+        resultado = a + b
+    elif op == "-":
+        resultado = a - b
+    elif op == "<<":
+        resultado = a << b
+    elif op == ">>":
+        resultado = a >> b
+    elif op == "&":
+        resultado = a & b
+    elif op == "^":
+        resultado = a ^ b
+    else:
+        resultado = a | b
+    if not 0 <= resultado < LIMITE_C:
+        raise ValueError("resultado intermedio fuera de rango")
+    return resultado
+
+
+def _reducir_por_precedencia(operandos: list[int], operadores: list[str]) -> tuple[int, list[tuple[str, int, int, int, str]]]:
+    """Evalúa izquierda a derecha dentro de cada nivel de precedencia y registra cada reducción (op, a, b, resultado, expresión restante)."""
+    valores = list(operandos)
+    ops = list(operadores)
+    reducciones = []
+    while ops:
+        nivel = max(PRECEDENCIA_C[o] for o in ops)
+        indice = next(i for i, o in enumerate(ops) if PRECEDENCIA_C[o] == nivel)
+        a, b, op = valores[indice], valores[indice + 1], ops[indice]
+        resultado = _aplicar(op, a, b)
+        valores[indice : indice + 2] = [resultado]
+        del ops[indice]
+        restante = " ".join(str(v) if i % 2 == 0 else ops[i // 2] for i, v in enumerate([x for par in zip(valores, ops + [""]) for x in par][:-1]))
+        reducciones.append((op, a, b, resultado, restante))
+    return valores[0], reducciones
+
+
+def precedencia_operadores(rng: random.Random, idioma: str) -> Problema | None:
+    n_ops = rng.randint(3, 5)
+    operadores = [rng.choice(tuple(PRECEDENCIA_C)) for _ in range(n_ops)]
+    if len({PRECEDENCIA_C[o] for o in operadores}) < 2:
+        return None
+    operandos = []
+    for i in range(n_ops + 1):
+        anterior = operadores[i - 1] if i else None
+        if anterior in ("<<", ">>"):
+            operandos.append(rng.randint(1, 4))
+        elif anterior in ("/", "%"):
+            operandos.append(rng.randint(2, 9))
+        else:
+            operandos.append(rng.randint(1, 40))
+    try:
+        resultado, reducciones = _reducir_por_precedencia(operandos, operadores)
+        izquierda_a_derecha = operandos[0]
+        for op, b in zip(operadores, operandos[1:]):
+            izquierda_a_derecha = _aplicar(op, izquierda_a_derecha, b)
+    except ValueError:
+        return None
+    if resultado > 10**6:
+        return None
+    expresion = " ".join(str(v) if i % 2 == 0 else operadores[i // 2] for i, v in enumerate([x for par in zip(operandos, operadores + [""]) for x in par][:-1]))
+    # Segundo camino: Python comparte precedencia y asociatividad con C para estos operadores sobre enteros no negativos.
+    comprobado = eval(expresion.replace("/", "//"), {"__builtins__": {}})  # noqa: S307 - expresión generada por este módulo
+    _exigir(comprobado == resultado, f"precedencia: {expresion} → {resultado} ≠ eval {comprobado}")
+    if izquierda_a_derecha == resultado:
+        return None
+    instruccion = t(
+        idioma,
+        f"En C, con enteros sin signo, ¿cuánto vale la expresión `{expresion}`? Aplica la precedencia y la asociatividad del lenguaje (la división es entera).",
+        f"In C, with unsigned integers, what is the value of the expression `{expresion}`? Apply the language's precedence and associativity (division is integer division).",
+    )
+    niveles_presentes = sorted({PRECEDENCIA_C[o] for o in operadores}, reverse=True)
+    orden = " > ".join(", ".join(sorted({o for o in operadores if PRECEDENCIA_C[o] == n})) for n in niveles_presentes)
+    lineas = [
+        t(
+            idioma,
+            f"Precedencia de mayor a menor entre los operadores presentes: {orden} (multiplicativos > aditivos > desplazamientos > & > ^ > |); a igual nivel se evalúa de izquierda a derecha.",
+            f"Precedence from highest to lowest among the operators present: {orden} (multiplicative > additive > shifts > & > ^ > |); at the same level, evaluate left to right.",
+        )
+    ]
+    for op, a, b, valor, restante in reducciones:
+        lineas.append(t(idioma, f"{NOMBRE_OPERADOR['es'][op]}: {a} {op} {b} = {valor} → `{restante}`.", f"{NOMBRE_OPERADOR['en'][op]}: {a} {op} {b} = {valor} → `{restante}`."))
+    comprobacion = t(
+        idioma,
+        f"evaluar ingenuamente de izquierda a derecha daría {izquierda_a_derecha}, distinto de {resultado}: la precedencia cambia el resultado.",
+        f"naively evaluating left to right would give {izquierda_a_derecha}, different from {resultado}: precedence changes the result.",
+    )
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(resultado), "precedencia_operadores")
+
+
+# --- 82. Autómatas finitos deterministas ------------------------------------------------------------
+
+
+def _dfa_aleatorio(rng: random.Random, estados: int) -> tuple[dict[tuple[int, str], int], set[int]]:
+    transiciones = {(q, s): rng.randrange(estados) for q in range(estados) for s in "ab"}
+    aceptacion = set(rng.sample(range(estados), rng.randint(1, estados - 1)))
+    return transiciones, aceptacion
+
+
+def _dfa_ejecutar(transiciones: dict[tuple[int, str], int], cadena: str, inicio: int = 0) -> list[int]:
+    camino = [inicio]
+    for simbolo in cadena:
+        camino.append(transiciones[(camino[-1], simbolo)])
+    return camino
+
+
+def _dfa_alcanzables(transiciones: dict[tuple[int, str], int], estados: int) -> set[int]:
+    vistos, pendientes = {0}, [0]
+    while pendientes:
+        q = pendientes.pop()
+        for s in "ab":
+            destino = transiciones[(q, s)]
+            if destino not in vistos:
+                vistos.add(destino)
+                pendientes.append(destino)
+    return vistos
+
+
+def _dfa_descripcion(transiciones: dict[tuple[int, str], int], aceptacion: set[int], estados: int, idioma: str) -> str:
+    tabla = "; ".join(f"q{q} —{s}→ q{transiciones[(q, s)]}" for q in range(estados) for s in "ab")
+    return t(
+        idioma,
+        f"Un autómata finito determinista tiene los estados q0…q{estados - 1}, alfabeto {{a, b}}, estado inicial q0 y estados de aceptación "
+        f"{{{', '.join(f'q{q}' for q in sorted(aceptacion))}}}. Transiciones: {tabla}.",
+        f"A deterministic finite automaton has states q0…q{estados - 1}, alphabet {{a, b}}, start state q0 and accepting states "
+        f"{{{', '.join(f'q{q}' for q in sorted(aceptacion))}}}. Transitions: {tabla}.",
+    )
+
+
+def automatas(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("estado_final", "cuantas_acepta", "mas_corta", "alcanzables"))
+    estados = rng.randint(3, 5) if modo != "alcanzables" else rng.randint(4, 6)
+    transiciones, aceptacion = _dfa_aleatorio(rng, estados)
+    alcanzables = _dfa_alcanzables(transiciones, estados)
+    if modo == "mas_corta":
+        # Para que la respuesta no sea trivial, los estados de aceptación se eligen entre los que están a distancia ≥ 2 de q0.
+        distancia_bfs = {0: 0}
+        pendientes = [0]
+        while pendientes:
+            q = pendientes.pop(0)
+            for s in "ab":
+                destino = transiciones[(q, s)]
+                if destino not in distancia_bfs:
+                    distancia_bfs[destino] = distancia_bfs[q] + 1
+                    pendientes.append(destino)
+        lejanos = [q for q, d in distancia_bfs.items() if d >= 2]
+        if not lejanos:
+            return None
+        aceptacion = set(rng.sample(lejanos, rng.randint(1, len(lejanos))))
+    descripcion = _dfa_descripcion(transiciones, aceptacion, estados, idioma)
+    if modo == "estado_final":
+        cadena = "".join(rng.choice("ab") for _ in range(rng.randint(6, 12)))
+        camino = _dfa_ejecutar(transiciones, cadena)
+        mitad = len(cadena) // 2
+        compuesto = _dfa_ejecutar(transiciones, cadena[mitad:], _dfa_ejecutar(transiciones, cadena[:mitad])[-1])[-1]
+        _exigir(compuesto == camino[-1], "dfa: componer las dos mitades no da el mismo estado")
+        instruccion = descripcion + " " + t(
+            idioma,
+            f"¿En qué estado termina tras leer la cadena {cadena}? Responde con el nombre del estado (por ejemplo, q2).",
+            f"Which state is it in after reading the string {cadena}? Answer with the state name (for example, q2).",
+        )
+        lineas = [t(idioma, f"Leo {simbolo}: q{camino[i]} → q{camino[i + 1]}.", f"Read {simbolo}: q{camino[i]} → q{camino[i + 1]}.") for i, simbolo in enumerate(cadena)]
+        acepta = camino[-1] in aceptacion
+        comprobacion = t(
+            idioma,
+            f"procesando primero {cadena[:mitad]} (termina en q{camino[mitad]}) y después {cadena[mitad:]} desde ahí se llega al mismo q{camino[-1]}, que {'es' if acepta else 'no es'} de aceptación: la cadena {'se acepta' if acepta else 'se rechaza'}.",
+            f"processing {cadena[:mitad]} first (ending in q{camino[mitad]}) and then {cadena[mitad:]} from there reaches the same q{camino[-1]}, which {'is' if acepta else 'is not'} accepting: the string is {'accepted' if acepta else 'rejected'}.",
+        )
+        respuesta = f"q{camino[-1]}"
+    elif modo == "cuantas_acepta":
+        n = rng.randint(4, 7)
+        # Programación dinámica: número de cadenas de longitud i que llevan a cada estado.
+        cuenta = {q: 0 for q in range(estados)}
+        cuenta[0] = 1
+        filas_dp = []
+        for _ in range(n):
+            siguiente = {q: 0 for q in range(estados)}
+            for q, c in cuenta.items():
+                for s in "ab":
+                    siguiente[transiciones[(q, s)]] += c
+            cuenta = siguiente
+            filas_dp.append(dict(cuenta))
+        aceptadas = sum(cuenta[q] for q in aceptacion)
+        if aceptadas == 0 or aceptadas == 2**n:
+            return None
+        fuerza_bruta = sum(1 for letras in itertools.product("ab", repeat=n) if _dfa_ejecutar(transiciones, "".join(letras))[-1] in aceptacion)
+        _exigir(fuerza_bruta == aceptadas, "dfa: la fuerza bruta discrepa de la programación dinámica")
+        instruccion = descripcion + " " + t(
+            idioma,
+            f"¿Cuántas cadenas de longitud exactamente {n} acepta?",
+            f"How many strings of length exactly {n} does it accept?",
+        )
+        lineas = [
+            t(
+                idioma,
+                "Cuento, por longitud, cuántas cadenas llevan a cada estado: con longitud 0 solo la cadena vacía, en q0. Cada paso reparte el recuento de cada estado entre sus dos transiciones.",
+                "Count, by length, how many strings lead to each state: at length 0 only the empty string, in q0. Each step distributes every state's count along its two transitions.",
+            )
+        ]
+        for i, fila in enumerate(filas_dp, 1):
+            lineas.append(t(idioma, f"Longitud {i}: ", f"Length {i}: ") + ", ".join(f"q{q} = {c}" for q, c in fila.items()) + ".")
+        lineas.append(t(idioma, f"Sumo los estados de aceptación: {' + '.join(f'q{q} = {cuenta[q]}' for q in sorted(aceptacion))} → {aceptadas}.", f"Add the accepting states: {' + '.join(f'q{q} = {cuenta[q]}' for q in sorted(aceptacion))} → {aceptadas}."))
+        comprobacion = t(
+            idioma,
+            f"los recuentos de cada longitud suman 2^{n} = {2**n} cadenas en total, y enumerar las {2**n} cadenas y simularlas una a una también da {fuerza_bruta} aceptadas.",
+            f"the counts at each length add up to 2^{n} = {2**n} strings in total, and enumerating all {2**n} strings and simulating each one also gives {fuerza_bruta} accepted.",
+        )
+        _exigir(sum(cuenta.values()) == 2**n, "dfa: los recuentos no suman 2^n")
+        respuesta = str(aceptadas)
+    elif modo == "mas_corta":
+        # BFS desde q0, guardando una cadena de ejemplo por estado.
+        distancia = {0: 0}
+        ejemplo = {0: ""}
+        cola = [0]
+        while cola:
+            q = cola.pop(0)
+            for s in "ab":
+                destino = transiciones[(q, s)]
+                if destino not in distancia:
+                    distancia[destino] = distancia[q] + 1
+                    ejemplo[destino] = ejemplo[q] + s
+                    cola.append(destino)
+        objetivo = min((q for q in aceptacion if q in distancia), key=lambda q: (distancia[q], q), default=None)
+        if objetivo is None or distancia[objetivo] < 2:
+            return None
+        longitud = distancia[objetivo]
+        # Fuerza bruta por longitudes crecientes.
+        minima = next(k for k in range(1, 8) if any(_dfa_ejecutar(transiciones, "".join(c))[-1] in aceptacion for c in itertools.product("ab", repeat=k)))
+        _exigir(minima == longitud, "dfa: la longitud mínima por BFS y por fuerza bruta discrepan")
+        instruccion = descripcion + " " + t(
+            idioma,
+            "¿Cuál es la longitud de la cadena más corta que acepta?",
+            "What is the length of the shortest string it accepts?",
+        )
+        niveles: dict[int, list[int]] = {}
+        for q, d in distancia.items():
+            niveles.setdefault(d, []).append(q)
+        lineas = [t(idioma, "Búsqueda en anchura desde q0: la distancia de cada estado es la longitud mínima de una cadena que llega a él.", "Breadth-first search from q0: each state's distance is the minimum length of a string reaching it.")]
+        for d in sorted(niveles):
+            lineas.append(t(idioma, f"Distancia {d}: {', '.join(f'q{q}' for q in sorted(niveles[d]))}.", f"Distance {d}: {', '.join(f'q{q}' for q in sorted(niveles[d]))}."))
+        lineas.append(t(idioma, f"El primer estado de aceptación alcanzado es q{objetivo}, a distancia {longitud}; por ejemplo con la cadena {ejemplo[objetivo]}.", f"The first accepting state reached is q{objetivo}, at distance {longitud}; for example with the string {ejemplo[objetivo]}."))
+        comprobacion = t(
+            idioma,
+            f"ninguna de las {sum(2**k for k in range(1, longitud))} cadenas de longitud 1 a {longitud - 1} termina en un estado de aceptación, y {ejemplo[objetivo]} sí.",
+            f"none of the {sum(2**k for k in range(1, longitud))} strings of length 1 to {longitud - 1} ends in an accepting state, and {ejemplo[objetivo]} does.",
+        )
+        respuesta = str(longitud)
+    else:
+        if len(alcanzables) == estados or len(alcanzables) < 2:
+            return None
+        # Segundo camino: cierre por iteración de conjuntos.
+        cierre = {0}
+        while True:
+            nuevo = cierre | {transiciones[(q, s)] for q in cierre for s in "ab"}
+            if nuevo == cierre:
+                break
+            cierre = nuevo
+        _exigir(cierre == alcanzables, "dfa: los alcanzables por DFS y por cierre discrepan")
+        instruccion = descripcion + " " + t(
+            idioma,
+            "¿Cuántos estados son alcanzables desde q0 (incluido q0)? Los demás podrían eliminarse al minimizar el autómata.",
+            "How many states are reachable from q0 (including q0)? The others could be removed when minimizing the automaton.",
+        )
+        orden = sorted(alcanzables)
+        lineas = [t(idioma, "Parto de q0 y añado los destinos de cada transición de los estados ya alcanzados hasta que no aparezca ninguno nuevo.", "Start from q0 and add the targets of every transition from already reached states until nothing new appears.")]
+        frontera, vistos = [0], {0}
+        while frontera:
+            nuevos = sorted({transiciones[(q, s)] for q in frontera for s in "ab"} - vistos)
+            if not nuevos:
+                break
+            lineas.append(t(idioma, f"Desde {', '.join(f'q{q}' for q in frontera)} se alcanzan nuevos: {', '.join(f'q{q}' for q in nuevos)}.", f"From {', '.join(f'q{q}' for q in frontera)} new states are reached: {', '.join(f'q{q}' for q in nuevos)}."))
+            vistos |= set(nuevos)
+            frontera = nuevos
+        lineas.append(t(idioma, f"Alcanzables: {', '.join(f'q{q}' for q in orden)} → {len(orden)}.", f"Reachable: {', '.join(f'q{q}' for q in orden)} → {len(orden)}."))
+        no_alcanzables = sorted(set(range(estados)) - alcanzables)
+        comprobacion = t(
+            idioma,
+            f"ninguna transición desde un estado alcanzable apunta a {', '.join(f'q{q}' for q in no_alcanzables)}, así que esos {len(no_alcanzables)} estados nunca se visitan.",
+            f"no transition from a reachable state points to {', '.join(f'q{q}' for q in no_alcanzables)}, so those {len(no_alcanzables)} states are never visited.",
+        )
+        respuesta = str(len(alcanzables))
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "automatas")
+
+
+# --- 83. Filtros de Bloom ---------------------------------------------------------------------------
+
+LN2 = math.log(2)
+
+
+def _bloom_fp(m: int, n: int, k: int) -> float:
+    return (1 - math.exp(-k * n / m)) ** k
+
+
+def filtro_bloom(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("tasa_fp", "k_optimo", "memoria", "elementos_maximos"))
+    formula = t(
+        idioma,
+        "Usa la aproximación habitual: tasa de falsos positivos p ≈ (1 − e^(−kn/m))^k para m bits, n elementos y k funciones hash.",
+        "Use the usual approximation: false-positive rate p ≈ (1 − e^(−kn/m))^k for m bits, n elements and k hash functions.",
+    )
+    if modo == "tasa_fp":
+        n = rng.randint(1, 50) * 1000
+        bits_por_elemento = rng.choice((4, 6, 8, 10, 12, 16))
+        m = n * bits_por_elemento
+        k = rng.randint(2, 8)
+        p = _bloom_fp(m, n, k)
+        alternativa = math.exp(k * math.log1p(-math.exp(-k * n / m)))
+        _exigir(abs(p - alternativa) < 1e-12, "bloom: dos evaluaciones de la fórmula discrepan")
+        respuesta = redondeo_seguro(Fraction(p * 100), 2)
+        if respuesta is None or p * 100 < 0.05:
+            return None
+        instruccion = t(
+            idioma,
+            f"Un filtro de Bloom tiene m = {m} bits, guarda n = {n} elementos y usa k = {k} funciones hash. {formula} ¿Cuál es la tasa de falsos positivos, en porcentaje con dos decimales?",
+            f"A Bloom filter has m = {m} bits, stores n = {n} elements and uses k = {k} hash functions. {formula} What is the false-positive rate, as a percentage with two decimals?",
+        )
+        exponente = Fraction(k * n, m)
+        lineas = [
+            t(idioma, f"kn/m = {k} × {n} / {m} = {_num(exponente)}.", f"kn/m = {k} × {n} / {m} = {_num(exponente)}."),
+            t(idioma, f"Probabilidad de que un bit siga a 0 tras las inserciones: e^(−{_num(exponente)}) ≈ {redondear(Fraction(math.exp(-k * n / m)), 4)}; de que esté a 1: 1 − eso ≈ {redondear(Fraction(1 - math.exp(-k * n / m)), 4)}.", f"Probability that a bit is still 0 after the insertions: e^(−{_num(exponente)}) ≈ {redondear(Fraction(math.exp(-k * n / m)), 4)}; that it is 1: 1 − that ≈ {redondear(Fraction(1 - math.exp(-k * n / m)), 4)}."),
+            t(idioma, f"Los k = {k} bits consultados deben estar todos a 1: {redondear(Fraction(1 - math.exp(-k * n / m)), 4)}^{k} ≈ {redondear(Fraction(p), 6)} = {respuesta} %.", f"All k = {k} probed bits must be 1: {redondear(Fraction(1 - math.exp(-k * n / m)), 4)}^{k} ≈ {redondear(Fraction(p), 6)} = {respuesta} %."),
+        ]
+        k_opt = max(1, round(m / n * LN2))
+        comprobacion = t(
+            idioma,
+            f"con {bits_por_elemento} bits por elemento el k óptimo sería ≈ {_num(Fraction(bits_por_elemento))}·ln 2 ≈ {redondear(Fraction(bits_por_elemento * LN2), 2)} → {k_opt}, con tasa {redondear(Fraction(_bloom_fp(m, n, k_opt) * 100), 2)} %"
+            + ("; coincide con el k dado." if k_opt == k else f", {'menor' if _bloom_fp(m, n, k_opt) < p else 'igual'} que la calculada."),
+            f"with {bits_por_elemento} bits per element the optimal k would be ≈ {_num(Fraction(bits_por_elemento))}·ln 2 ≈ {redondear(Fraction(bits_por_elemento * LN2), 2)} → {k_opt}, with rate {redondear(Fraction(_bloom_fp(m, n, k_opt) * 100), 2)} %"
+            + ("; it matches the given k." if k_opt == k else f", {'lower than' if _bloom_fp(m, n, k_opt) < p else 'equal to'} the one computed."),
+        )
+        _exigir(_bloom_fp(m, n, k_opt) <= p + 1e-12, "bloom: el k óptimo no minimiza la tasa")
+    elif modo == "k_optimo":
+        n = rng.randint(1, 90) * 10000
+        m = n * rng.choice((5, 7, 9, 11, 13, 15, 18, 20, 24))
+        k_real = m / n * LN2
+        k = round(k_real)
+        if abs(k_real - k) < 0.02 or abs(k_real - k) > 0.45:
+            return None
+        tasas = {j: _bloom_fp(m, n, j) for j in range(1, 30)}
+        mejor = min(tasas, key=tasas.get)
+        _exigir(mejor == k, f"bloom: el mínimo numérico ({mejor}) no coincide con round(m/n·ln2) = {k}")
+        instruccion = t(
+            idioma,
+            f"Un filtro de Bloom de m = {m} bits va a guardar n = {n} elementos. {formula} ¿Cuántas funciones hash k minimizan la tasa de falsos positivos (redondeando k = (m/n)·ln 2 al entero más cercano)?",
+            f"A Bloom filter with m = {m} bits will store n = {n} elements. {formula} How many hash functions k minimize the false-positive rate (rounding k = (m/n)·ln 2 to the nearest integer)?",
+        )
+        lineas = [
+            t(idioma, f"Bits por elemento: m/n = {m}/{n} = {m // n}.", f"Bits per element: m/n = {m}/{n} = {m // n}."),
+            t(idioma, f"k = (m/n)·ln 2 = {m // n} × 0.6931 ≈ {redondear(Fraction(k_real), 3)} → redondeado, {k}.", f"k = (m/n)·ln 2 = {m // n} × 0.6931 ≈ {redondear(Fraction(k_real), 3)} → rounded, {k}."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"tasas con k = {k - 1}, {k}, {k + 1}: {redondear(Fraction(tasas[k - 1] * 100), 3)} %, {redondear(Fraction(tasas[k] * 100), 3)} %, {redondear(Fraction(tasas[k + 1] * 100), 3)} %; la del medio es la menor." if k > 1 else f"tasas con k = 1 y 2: {redondear(Fraction(tasas[1] * 100), 3)} % y {redondear(Fraction(tasas[2] * 100), 3)} %; la primera es menor.",
+            f"rates with k = {k - 1}, {k}, {k + 1}: {redondear(Fraction(tasas[k - 1] * 100), 3)} %, {redondear(Fraction(tasas[k] * 100), 3)} %, {redondear(Fraction(tasas[k + 1] * 100), 3)} %; the middle one is the lowest." if k > 1 else f"rates with k = 1 and 2: {redondear(Fraction(tasas[1] * 100), 3)} % and {redondear(Fraction(tasas[2] * 100), 3)} %; the first is lower.",
+        )
+        respuesta = str(k)
+    elif modo == "memoria":
+        n = rng.randint(1, 500) * 10000
+        p_txt = rng.choice(("0.1", "0.5", "1", "2", "5"))
+        p = float(p_txt) / 100
+        m = -n * math.log(p) / LN2**2
+        kib = Fraction(m) / 8192
+        respuesta = redondeo_seguro(kib, 1)
+        if respuesta is None:
+            return None
+        k_opt = round(m / n * LN2)
+        p_real = _bloom_fp(math.ceil(m), n, k_opt)
+        _exigir(abs(p_real - p) < p * 0.02, "bloom: con el m calculado y el k óptimo la tasa no es la pedida")
+        instruccion = t(
+            idioma,
+            f"Se quiere un filtro de Bloom para n = {n} elementos con una tasa de falsos positivos del {p_txt} %, usando el número óptimo de funciones hash. "
+            f"Con la fórmula m = −n·ln p / (ln 2)², ¿cuántos KiB ocupa el vector de bits? Redondea a un decimal.",
+            f"A Bloom filter is wanted for n = {n} elements with a {p_txt} % false-positive rate, using the optimal number of hash functions. "
+            f"With the formula m = −n·ln p / (ln 2)², how many KiB does the bit array take? Round to one decimal.",
+        )
+        bits_elemento = -math.log(p) / LN2**2
+        lineas = [
+            t(idioma, f"Bits por elemento: −ln({_num(Fraction(p_txt) / 100)}) / (ln 2)² = {redondear(Fraction(-math.log(p)), 4)} / {redondear(Fraction(LN2**2), 4)} ≈ {redondear(Fraction(bits_elemento), 3)}.", f"Bits per element: −ln({_num(Fraction(p_txt) / 100)}) / (ln 2)² = {redondear(Fraction(-math.log(p)), 4)} / {redondear(Fraction(LN2**2), 4)} ≈ {redondear(Fraction(bits_elemento), 3)}."),
+            t(idioma, f"m = {n} × {redondear(Fraction(bits_elemento), 3)} ≈ {redondear(Fraction(m), 0)} bits.", f"m = {n} × {redondear(Fraction(bits_elemento), 3)} ≈ {redondear(Fraction(m), 0)} bits."),
+            t(idioma, f"En KiB: {redondear(Fraction(m), 0)} / 8192 ≈ {respuesta} KiB.", f"In KiB: {redondear(Fraction(m), 0)} / 8192 ≈ {respuesta} KiB."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"con k = {k_opt} funciones hash (el óptimo para {redondear(Fraction(bits_elemento), 2)} bits por elemento) la tasa recalculada es {redondear(Fraction(p_real * 100), 3)} %, la pedida; frente a los {redondear(Fraction(n * 8 * 32, 8192), 1)} KiB que ocuparían {n} claves de 32 bytes sin filtro.",
+            f"with k = {k_opt} hash functions (optimal for {redondear(Fraction(bits_elemento), 2)} bits per element) the recomputed rate is {redondear(Fraction(p_real * 100), 3)} %, as requested; compared with the {redondear(Fraction(n * 8 * 32, 8192), 1)} KiB that {n} 32-byte keys would take without a filter.",
+        )
+    else:
+        m = rng.choice((2**16, 2**18, 2**20, 2**22, 2**24))
+        k = rng.randint(3, 8)
+        p_txt = rng.choice(("0.1", "0.5", "1", "2", "5"))
+        p = float(p_txt) / 100
+        n_max = math.floor(-m * math.log(1 - p ** (1 / k)) / k)
+        if n_max < 10:
+            return None
+        _exigir(_bloom_fp(m, n_max, k) <= p + 1e-12 < _bloom_fp(m, n_max + 1, k) + 1e-12, "bloom: n_max no acota la tasa pedida")
+        instruccion = t(
+            idioma,
+            f"Un filtro de Bloom tiene m = {m} bits y k = {k} funciones hash. {formula} ¿Cuántos elementos como máximo puede contener sin que la tasa de falsos positivos supere el {p_txt} %? Responde con el entero (redondeando hacia abajo).",
+            f"A Bloom filter has m = {m} bits and k = {k} hash functions. {formula} How many elements at most can it hold without the false-positive rate exceeding {p_txt} %? Answer with the integer (rounding down).",
+        )
+        raiz = p ** (1 / k)
+        lineas = [
+            t(idioma, "Despejo n de p = (1 − e^(−kn/m))^k: e^(−kn/m) = 1 − p^(1/k), luego n = −(m/k)·ln(1 − p^(1/k)).", "Solve p = (1 − e^(−kn/m))^k for n: e^(−kn/m) = 1 − p^(1/k), hence n = −(m/k)·ln(1 − p^(1/k))."),
+            t(idioma, f"p^(1/k) = {_num(Fraction(p_txt) / 100)}^(1/{k}) ≈ {redondear(Fraction(raiz), 5)}; 1 − eso ≈ {redondear(Fraction(1 - raiz), 5)}; ln ≈ {redondear(Fraction(math.log(1 - raiz)), 5)}.", f"p^(1/k) = {_num(Fraction(p_txt) / 100)}^(1/{k}) ≈ {redondear(Fraction(raiz), 5)}; 1 − that ≈ {redondear(Fraction(1 - raiz), 5)}; ln ≈ {redondear(Fraction(math.log(1 - raiz)), 5)}."),
+            t(idioma, f"n = −({m}/{k}) × {redondear(Fraction(math.log(1 - raiz)), 5)} ≈ {redondear(Fraction(-m * math.log(1 - raiz) / k), 1)} → ⌊·⌋ = {n_max}.", f"n = −({m}/{k}) × {redondear(Fraction(math.log(1 - raiz)), 5)} ≈ {redondear(Fraction(-m * math.log(1 - raiz) / k), 1)} → ⌊·⌋ = {n_max}."),
+        ]
+        comprobacion = t(
+            idioma,
+            f"con n = {n_max} la tasa es {redondear(Fraction(_bloom_fp(m, n_max, k) * 100), 4)} % ≤ {p_txt} %, y con {n_max + 1} sube a {redondear(Fraction(_bloom_fp(m, n_max + 1, k) * 100), 4)} %.",
+            f"with n = {n_max} the rate is {redondear(Fraction(_bloom_fp(m, n_max, k) * 100), 4)} % ≤ {p_txt} %, and with {n_max + 1} it rises to {redondear(Fraction(_bloom_fp(m, n_max + 1, k) * 100), 4)} %.",
+        )
+        respuesta = str(n_max)
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "filtro_bloom")
+
+
+# --- 84. Cobertura de ramas -------------------------------------------------------------------------
+
+
+def _funcion_con_ramas(rng: random.Random) -> tuple[str, list[tuple[str, Callable[[int, int], bool]]], str]:
+    """Devuelve el código fuente, las ramas (etiqueta, predicado sobre (x, y)) en orden y el nombre de la función."""
+    a, b, c, d = rng.randint(5, 40), rng.choice((2, 3, 4, 5)), rng.randint(10, 60), rng.randint(3, 30)
+    nombre = rng.choice(("clasificar", "evaluar", "puntuar", "etiquetar"))
+    codigo = (
+        f"def {nombre}(x, y):\n"
+        f"    if x > {a}:\n"
+        f"        base = x - {a}\n"
+        f"    else:\n"
+        f"        base = {a} - x\n"
+        f"    if y % {b} == 0 and x < {c}:\n"
+        f"        return base * 2\n"
+        f"    elif y > {d}:\n"
+        f"        return base + y\n"
+        f"    else:\n"
+        f"        return base\n"
+    )
+    ramas = [
+        (f"if x > {a}", lambda x, y: x > a),
+        (f"else (x <= {a})", lambda x, y: x <= a),
+        (f"if y % {b} == 0 and x < {c}", lambda x, y: y % b == 0 and x < c),
+        (f"elif y > {d}", lambda x, y: not (y % b == 0 and x < c) and y > d),
+        (f"else (y % {b} != 0 o x >= {c}, y <= {d})", lambda x, y: not (y % b == 0 and x < c) and y <= d),
+    ]
+    return codigo, ramas, nombre
+
+
+def _instrumentar(codigo: str) -> str:
+    """Inserta un registro de rama tras cada cabecera if/elif/else del código generado."""
+    lineas = []
+    indice = 0
+    for linea in codigo.split("\n"):
+        lineas.append(linea)
+        if linea.strip().endswith(":") and not linea.startswith("def"):
+            sangria = " " * (len(linea) - len(linea.lstrip()) + 4)
+            lineas.append(f"{sangria}_cubiertas.add({indice})")
+            indice += 1
+    return "\n".join(lineas)
+
+
+def cobertura_ramas(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("cubiertas", "sin_cubrir", "casos_minimos"))
+    codigo, ramas, nombre = _funcion_con_ramas(rng)
+    casos = [(rng.randint(0, 70), rng.randint(0, 40)) for _ in range(rng.randint(3, 5))]
+    if len(set(casos)) < len(casos):
+        return None
+    por_caso = [{i for i, (_, predicado) in enumerate(ramas) if predicado(x, y)} for x, y in casos]
+    _exigir(all(len(c) == 2 for c in por_caso), "cobertura: cada caso debe tomar exactamente una rama de cada if")
+    cubiertas = set().union(*por_caso)
+    # Segundo camino: ejecutar el código instrumentado.
+    espacio: dict = {"_cubiertas": set()}
+    exec(_instrumentar(codigo), espacio)  # noqa: S102 - código generado por este módulo
+    ejecutadas = set()
+    for x, y in casos:
+        espacio["_cubiertas"].clear()
+        espacio[nombre](x, y)
+        _exigir(espacio["_cubiertas"] == por_caso[casos.index((x, y))], f"cobertura: la ejecución de {nombre}({x}, {y}) no coincide con los predicados")
+        ejecutadas |= espacio["_cubiertas"]
+    _exigir(ejecutadas == cubiertas, "cobertura: la ejecución instrumentada discrepa del análisis")
+    if modo != "casos_minimos" and (len(cubiertas) == len(ramas) or len(cubiertas) <= 2):
+        return None
+    lista_casos = ", ".join(f"({x}, {y})" for x, y in casos)
+    contexto = t(
+        idioma,
+        f"Se mide la cobertura de ramas de esta función con los casos de prueba (x, y) = {lista_casos}. Cada `if`/`elif`/`else` cuenta como una rama distinta (hay {len(ramas)} en total).",
+        f"Branch coverage of this function is measured with the test cases (x, y) = {lista_casos}. Each `if`/`elif`/`else` arm counts as a distinct branch ({len(ramas)} in total).",
+    )
+    lineas = []
+    for (x, y), tomadas in zip(casos, por_caso):
+        nombres = " ; ".join(ramas[i][0] for i in sorted(tomadas))
+        lineas.append(t(idioma, f"({x}, {y}): entra en {nombres}.", f"({x}, {y}): takes {nombres}."))
+    if modo == "casos_minimos":
+        minimo = None
+        for tamano in range(1, len(casos) + 1):
+            if any(set().union(*(por_caso[i] for i in combinacion)) == set(range(len(ramas))) for combinacion in itertools.combinations(range(len(casos)), tamano)):
+                minimo = tamano
+                break
+        if minimo is None or minimo < 2:
+            return None
+        pregunta = t(
+            idioma,
+            "¿Cuál es el menor número de esos casos que, juntos, cubren las cinco ramas?",
+            "What is the smallest number of those cases that together cover all five branches?",
+        )
+        lineas.append(t(idioma, f"Hacen falta al menos {minimo} casos: ninguna combinación de {minimo - 1} cubre las {len(ramas)} ramas y alguna de {minimo} sí.", f"At least {minimo} cases are needed: no combination of {minimo - 1} covers all {len(ramas)} branches and some combination of {minimo} does."))
+        comprobacion = t(
+            idioma,
+            f"cada caso cubre exactamente 2 ramas (una por cada `if`), así que con {minimo - 1} casos se cubren como mucho {2 * (minimo - 1)} y hacen falta 3 brazos distintos en el segundo `if`.",
+            f"each case covers exactly 2 branches (one per `if`), so {minimo - 1} cases cover at most {2 * (minimo - 1)}, and the second `if` needs 3 distinct arms.",
+        )
+        respuesta = str(minimo)
+    else:
+        sin_cubrir = sorted(set(range(len(ramas))) - cubiertas)
+        lineas.append(t(idioma, f"Ramas cubiertas: {len(cubiertas)} de {len(ramas)}; sin cubrir: {', '.join(ramas[i][0] for i in sin_cubrir)}.", f"Branches covered: {len(cubiertas)} of {len(ramas)}; uncovered: {', '.join(ramas[i][0] for i in sin_cubrir)}."))
+        pregunta = t(
+            idioma,
+            "¿Cuántas ramas quedan sin cubrir?" if modo == "sin_cubrir" else "¿Cuántas ramas distintas cubren esos casos?",
+            "How many branches remain uncovered?" if modo == "sin_cubrir" else "How many distinct branches do those cases cover?",
+        )
+        comprobacion = t(
+            idioma,
+            f"ejecutando la función instrumentada con los {len(casos)} casos se registran exactamente las ramas {', '.join(str(i + 1) for i in sorted(cubiertas))} (numeradas en orden de aparición); {len(cubiertas)} + {len(sin_cubrir)} = {len(ramas)}.",
+            f"running the instrumented function with the {len(casos)} cases records exactly branches {', '.join(str(i + 1) for i in sorted(cubiertas))} (numbered in order of appearance); {len(cubiertas)} + {len(sin_cubrir)} = {len(ramas)}.",
+        )
+        respuesta = str(len(sin_cubrir) if modo == "sin_cubrir" else len(cubiertas))
+    instruccion = f"{contexto}\n\n{_bloque(codigo.rstrip())}\n\n{pregunta}"
+    pasos = _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "cobertura_ramas")
+
+
+# --- 85. Grafo de commits de git ------------------------------------------------------------------
+
+RAMAS_GIT_EXTRA = ("feature", "hotfix")
+ACCIONES_GIT = ("commit", "commit", "merge", "merge", "merge", "rebase", "rebase", "cherry", "cherry", "reset")
+MODOS_GIT = ("alcanzables", "adelante", "detras", "merge_base", "padres", "head_tras_reset", "total_refs")
+
+
+@dataclass(frozen=True)
+class _CommitGit:
+    mensaje: str
+    nombre: str
+    padres: tuple[int, ...]
+    ancestros: frozenset[int]
+    profundidad: int
+
+
+def _ancestros_dfs(commits: list[_CommitGit], inicio: int) -> set[int]:
+    """Ancestros (incluido el propio commit) recorriendo los padres desde cero, sin usar el conjunto incremental."""
+    vistos: set[int] = set()
+    pila = [inicio]
+    while pila:
+        actual = pila.pop()
+        if actual not in vistos:
+            vistos.add(actual)
+            pila.extend(commits[actual].padres)
+    return vistos
+
+
+class _RepoGit:
+    """Repositorio simulado: commits inmutables, ramas como punteros y HEAD siempre en una rama.
+
+    Cada commit guarda su conjunto de ancestros (incluido él mismo), calculado de forma incremental al crearlo, y la
+    longitud de su cadena de primeros padres. Las órdenes que en git no tendrían efecto (merge ya al día, rebase sin
+    divergencia) o que crearían un commit con los mismos padres y mensaje que otro existente (git podría producir el
+    mismo hash si coincide el segundo) se rechazan devolviendo False, así el bloque se reproduce tal cual con git real.
+    """
+
+    def __init__(self, idioma: str) -> None:
+        self.idioma = idioma
+        self.commits: list[_CommitGit] = []
+        self.ramas: dict[str, int] = {}
+        self.actual = "main"
+        self.siguiente = 1
+        self.ordenes = ["git init -q -b main"]
+        self.eventos: list[str] = []
+        self.tipos: list[str] = []
+        self.ultimo_merge: tuple[int, int] = (0, 0)
+        self.ultimo_reset: tuple[int, int] = (0, 0)
+
+    def nombre(self, indice: int) -> str:
+        return self.commits[indice].nombre
+
+    def nombres(self, indices) -> str:
+        return ", ".join(self.nombre(i) for i in sorted(indices))
+
+    def cabeza(self) -> int:
+        return self.ramas[self.actual]
+
+    def primer_padre(self, indice: int, saltos: int) -> int:
+        for _ in range(saltos):
+            indice = self.commits[indice].padres[0]
+        return indice
+
+    def _evento(self, es: str, en: str) -> None:
+        self.eventos.append(t(self.idioma, es, en))
+
+    def _mensaje_nuevo(self) -> str:
+        mensaje = f"c{self.siguiente}"
+        self.siguiente += 1
+        return mensaje
+
+    def _repetiria_commit(self, mensaje: str, padres: tuple[int, ...]) -> bool:
+        return any(c.mensaje == mensaje and c.padres == padres for c in self.commits)
+
+    def _crear(self, mensaje: str, padres: tuple[int, ...]) -> int:
+        indice = len(self.commits)
+        copias = sum(1 for c in self.commits if c.mensaje == mensaje)
+        ancestros = frozenset({indice}).union(*(self.commits[p].ancestros for p in padres))
+        profundidad = 1 + (self.commits[padres[0]].profundidad if padres else 0)
+        self.commits.append(_CommitGit(mensaje, mensaje + "'" * copias, padres, ancestros, profundidad))
+        return indice
+
+    def commit(self) -> bool:
+        mensaje = self._mensaje_nuevo()
+        padres = (self.cabeza(),) if self.ramas else ()
+        nuevo = self._crear(mensaje, padres)
+        self.ramas[self.actual] = nuevo
+        self.ordenes.append(f'git commit -q --allow-empty -m "{mensaje}"')
+        if padres:
+            padre = self.nombre(padres[0])
+            self._evento(
+                f"commit → {mensaje} (padre {padre}); {self.actual} apunta a {mensaje}.",
+                f"commit → {mensaje} (parent {padre}); {self.actual} points to {mensaje}.",
+            )
+        else:
+            self._evento(
+                f"commit → {mensaje}, el commit raíz; main apunta a {mensaje}.",
+                f"commit → {mensaje}, the root commit; main points to {mensaje}.",
+            )
+        self.tipos.append("commit")
+        return True
+
+    def crear_rama(self, rama: str) -> bool:
+        if rama in self.ramas:
+            return False
+        self.ramas[rama] = self.cabeza()
+        self.actual = rama
+        self.ordenes.append(f"git switch -q -c {rama}")
+        punta = self.nombre(self.cabeza())
+        self._evento(
+            f"switch -c {rama} → {rama} nace en {punta} y HEAD pasa a {rama}.",
+            f"switch -c {rama} → {rama} is created at {punta} and HEAD moves to {rama}.",
+        )
+        self.tipos.append("rama")
+        return True
+
+    def cambiar(self, rama: str) -> bool:
+        if rama == self.actual or rama not in self.ramas:
+            return False
+        self.actual = rama
+        self.ordenes.append(f"git switch -q {rama}")
+        punta = self.nombre(self.cabeza())
+        self._evento(f"switch {rama} → HEAD pasa a {rama} ({punta}).", f"switch {rama} → HEAD moves to {rama} ({punta}).")
+        self.tipos.append("cambiar")
+        return True
+
+    def merge(self, rama: str) -> bool:
+        if rama == self.actual or rama not in self.ramas:
+            return False
+        cabeza, otro = self.cabeza(), self.ramas[rama]
+        if otro in self.commits[cabeza].ancestros:
+            return False
+        mensaje = self._mensaje_nuevo()
+        self.ordenes.append(f'git merge -q --no-edit -m "{mensaje}" {rama}')
+        self.ultimo_merge = (cabeza, otro)
+        antes, destino = self.nombre(cabeza), self.nombre(otro)
+        if cabeza in self.commits[otro].ancestros:
+            self.ramas[self.actual] = otro
+            self._evento(
+                f"merge {rama}: {antes} es ancestro de {destino} → fast-forward, {self.actual} avanza "
+                f"a {destino}; no se crea commit y el mensaje {mensaje} no se usa.",
+                f"merge {rama}: {antes} is an ancestor of {destino} → fast-forward, {self.actual} moves "
+                f"to {destino}; no commit is created and the message {mensaje} is unused.",
+            )
+        else:
+            self.ramas[self.actual] = self._crear(mensaje, (cabeza, otro))
+            self._evento(
+                f"merge {rama}: las historias divergen → commit de merge {mensaje} con padres {antes} (primero) y {destino}.",
+                f"merge {rama}: the histories diverge → merge commit {mensaje} with parents {antes} (first) and {destino}.",
+            )
+        self.tipos.append("merge")
+        return True
+
+    def rebase(self, rama: str) -> bool:
+        if rama == self.actual or rama not in self.ramas:
+            return False
+        cabeza, base = self.cabeza(), self.ramas[rama]
+        de_base = self.commits[base].ancestros
+        if base in self.commits[cabeza].ancestros or cabeza in de_base:
+            return False
+        cadena: list[int] = []
+        actual = cabeza
+        while actual not in de_base:
+            if len(self.commits[actual].padres) != 1:
+                return False
+            cadena.append(actual)
+            actual = self.commits[actual].padres[0]
+        if set(cadena) != self.commits[cabeza].ancestros - de_base:
+            return False
+        cadena.reverse()
+        if self._repetiria_commit(self.commits[cadena[0]].mensaje, (base,)):
+            return False
+        padre = base
+        copias = []
+        for original in cadena:
+            padre = self._crear(self.commits[original].mensaje, (padre,))
+            copias.append(padre)
+        self.ramas[self.actual] = padre
+        self.ordenes.append(f"git rebase -q {rama}")
+        originales, nuevas, sobre = self.nombres(cadena), self.nombres(copias), self.nombre(base)
+        self._evento(
+            f"rebase {rama}: los commits propios ({originales}) se copian sobre {sobre} → {nuevas}; {self.actual} "
+            f"apunta a {self.nombre(padre)} y los originales dejan de estar en {self.actual}.",
+            f"rebase {rama}: the branch's own commits ({originales}) are copied onto {sobre} → {nuevas}; "
+            f"{self.actual} points to {self.nombre(padre)} and the originals are no longer on {self.actual}.",
+        )
+        self.tipos.append("rebase")
+        return True
+
+    def reset(self, saltos: int) -> bool:
+        cabeza = self.cabeza()
+        if self.commits[cabeza].profundidad <= saltos:
+            return False
+        destino = self.primer_padre(cabeza, saltos)
+        self.ramas[self.actual] = destino
+        self.ultimo_reset = (cabeza, saltos)
+        self.ordenes.append(f"git reset -q --hard HEAD~{saltos}")
+        antes, despues = self.nombre(cabeza), self.nombre(destino)
+        self._evento(
+            f"reset --hard HEAD~{saltos} → {self.actual} retrocede {saltos} primer(os) padre(s): de {antes} a {despues}.",
+            f"reset --hard HEAD~{saltos} → {self.actual} moves back {saltos} first parent(s): from {antes} to {despues}.",
+        )
+        self.tipos.append("reset")
+        return True
+
+    def cherry_pick(self, rama: str, saltos: int) -> bool:
+        if rama == self.actual or rama not in self.ramas:
+            return False
+        punta = self.ramas[rama]
+        if self.commits[punta].profundidad <= saltos:
+            return False
+        objetivo = self.primer_padre(punta, saltos)
+        cabeza = self.cabeza()
+        if len(self.commits[objetivo].padres) != 1 or objetivo in self.commits[cabeza].ancestros:
+            return False
+        mensaje = self.commits[objetivo].mensaje
+        if self._repetiria_commit(mensaje, (cabeza,)):
+            return False
+        nuevo = self._crear(mensaje, (cabeza,))
+        self.ramas[self.actual] = nuevo
+        referencia = rama if saltos == 0 else f"{rama}~{saltos}"
+        self.ordenes.append(f"git cherry-pick --allow-empty {referencia}")
+        elegido, copia, sobre = self.nombre(objetivo), self.nombre(nuevo), self.nombre(cabeza)
+        self._evento(
+            f"cherry-pick {referencia} ({elegido}) → copia {copia} sobre {sobre}; {self.actual} apunta a {copia}.",
+            f"cherry-pick {referencia} ({elegido}) → copy {copia} on top of {sobre}; {self.actual} points to {copia}.",
+        )
+        self.tipos.append("cherry")
+        return True
+
+
+def _integrar_git(repo: _RepoGit, rng: random.Random, accion: str) -> bool:
+    """Ejecuta una orden de integración desde una rama elegida al azar; si no aplica, deshace el `switch` previo."""
+    rama = rng.choice(sorted(repo.ramas))
+    otras = [r for r in sorted(repo.ramas) if r != rama]
+    previa, n_ordenes, n_eventos, n_tipos = repo.actual, len(repo.ordenes), len(repo.eventos), len(repo.tipos)
+    if rama != previa:
+        repo.cambiar(rama)
+    if accion == "merge":
+        hecho = repo.merge(rng.choice(otras))
+    elif accion == "rebase":
+        hecho = repo.rebase(rng.choice(otras))
+    elif accion == "cherry":
+        hecho = repo.cherry_pick(rng.choice(otras), rng.choice((0, 0, 1)))
+    elif accion == "reset":
+        hecho = repo.reset(rng.randint(1, 3))
+    else:
+        hecho = repo.commit()
+    if not hecho:
+        repo.actual = previa
+        del repo.ordenes[n_ordenes:], repo.eventos[n_eventos:], repo.tipos[n_tipos:]
+    return hecho
+
+
+def _repo_git_aleatorio(rng: random.Random, idioma: str, modo: str) -> _RepoGit | None:
+    repo = _RepoGit(idioma)
+    for _ in range(rng.randint(1, 2)):
+        repo.commit()
+    repo.crear_rama("feature")
+    for _ in range(rng.randint(1, 3)):
+        repo.commit()
+    repo.cambiar("main")
+    for _ in range(rng.randint(0, 2)):
+        repo.commit()
+    if rng.random() < 0.4:
+        repo.crear_rama("hotfix")
+        for _ in range(rng.randint(1, 2)):
+            repo.commit()
+    integraciones, deseadas = 0, rng.randint(2, 4)
+    for _ in range(12):
+        if integraciones >= deseadas:
+            break
+        accion = rng.choice(ACCIONES_GIT)
+        if _integrar_git(repo, rng, accion) and accion != "commit":
+            integraciones += 1
+    if not {"merge", "rebase", "cherry"} & set(repo.tipos):
+        return None
+    final = {"padres": "merge", "head_tras_reset": "reset"}.get(modo)
+    if final and not any(_integrar_git(repo, rng, final) for _ in range(6)):
+        return None
+    return repo
+
+
+def git_estado(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(MODOS_GIT)
+    repo = _repo_git_aleatorio(rng, idioma, modo)
+    if repo is None:
+        return None
+    commits, ramas = repo.commits, repo.ramas
+    otra = rng.choice([r for r in sorted(ramas) if r != "main"])
+    if modo == "alcanzables":
+        rama = rng.choice(sorted(ramas))
+        punta = ramas[rama]
+        alcanzables = commits[punta].ancestros
+        _exigir(set(alcanzables) == _ancestros_dfs(commits, punta), "git alcanzables: DFS ≠ conjunto incremental")
+        respuesta = len(alcanzables)
+        cadena = [repo.primer_padre(punta, i) for i in range(commits[punta].profundidad)]
+        _exigir(set(cadena) <= alcanzables, "git alcanzables: la cadena de primeros padres no está dentro")
+        consulta = f"git rev-list --count {rama}"
+        final = t(
+            idioma,
+            f"Alcanzables desde {rama} ({repo.nombre(punta)}) siguiendo todos los padres: {repo.nombres(alcanzables)} → {respuesta}.",
+            f"Reachable from {rama} ({repo.nombre(punta)}) following every parent: {repo.nombres(alcanzables)} → {respuesta}.",
+        )
+        fuera = respuesta - len(cadena)
+        comprobacion = t(
+            idioma,
+            f"por primeros padres hay {len(cadena)} commits ({' → '.join(repo.nombre(c) for c in cadena)}) "
+            f"y los otros {fuera} entran por el segundo padre de algún merge: {len(cadena)} + {fuera} "
+            f"= {respuesta}.",
+            f"along first parents there are {len(cadena)} commits ({' → '.join(repo.nombre(c) for c in cadena)}) "
+            f"and the other {fuera} come in through a merge's second parent: {len(cadena)} + {fuera} "
+            f"= {respuesta}.",
+        )
+    elif modo in ("adelante", "detras"):
+        desde, hasta = ("main", otra) if modo == "adelante" else (otra, "main")
+        de_hasta, de_desde = commits[ramas[hasta]].ancestros, commits[ramas[desde]].ancestros
+        solo = de_hasta - de_desde
+        _exigir(solo == _ancestros_dfs(commits, ramas[hasta]) - _ancestros_dfs(commits, ramas[desde]), "git rango: DFS ≠ incremental")
+        if not solo:
+            return None
+        respuesta = len(solo)
+        consulta = f"git rev-list --count {desde}..{hasta}"
+        final = t(
+            idioma,
+            f"{desde}..{hasta} = alcanzables desde {hasta} ({repo.nombre(ramas[hasta])}) pero no desde "
+            f"{desde} ({repo.nombre(ramas[desde])}): {repo.nombres(solo)} → {respuesta}.",
+            f"{desde}..{hasta} = reachable from {hasta} ({repo.nombre(ramas[hasta])}) but not from {desde} "
+            f"({repo.nombre(ramas[desde])}): {repo.nombres(solo)} → {respuesta}.",
+        )
+        comunes = len(de_hasta & de_desde)
+        comprobacion = t(
+            idioma,
+            f"{hasta} alcanza {len(de_hasta)} commits, de los que {comunes} también alcanza {desde}: "
+            f"{len(de_hasta)} − {comunes} = {respuesta}.",
+            f"{hasta} reaches {len(de_hasta)} commits, {comunes} of which {desde} also reaches: "
+            f"{len(de_hasta)} − {comunes} = {respuesta}.",
+        )
+    elif modo == "merge_base":
+        a, b = ramas["main"], ramas[otra]
+        comunes = commits[a].ancestros & commits[b].ancestros
+        maximales = [c for c in sorted(comunes) if not any(d != c and c in commits[d].ancestros for d in comunes)]
+        if len(maximales) != 1:
+            return None
+        base = maximales[0]
+        comunes_dfs = _ancestros_dfs(commits, a) & _ancestros_dfs(commits, b)
+        candidatos = [c for c in sorted(comunes_dfs) if _ancestros_dfs(commits, c) == comunes_dfs]
+        _exigir(candidatos == maximales, "git merge-base: métodos distintos")
+        if base in (a, b) and rng.random() < 0.6:
+            return None
+        respuesta = commits[base].mensaje
+        consulta = f"git merge-base main {otra}"
+        final = t(
+            idioma,
+            f"Ancestros comunes de main ({repo.nombre(a)}) y {otra} ({repo.nombre(b)}): {repo.nombres(comunes)}. "
+            f"El mejor es el único que no tiene descendientes entre ellos: {repo.nombre(base)}, cuyo "
+            f"mensaje es {respuesta}.",
+            f"Common ancestors of main ({repo.nombre(a)}) and {otra} ({repo.nombre(b)}): {repo.nombres(comunes)}. "
+            f"The best one is the only one with no descendant among them: {repo.nombre(base)}, whose "
+            f"message is {respuesta}.",
+        )
+        comprobacion = t(
+            idioma,
+            f"los {len(comunes)} ancestros comunes son exactamente los ancestros de {repo.nombre(base)} "
+            "(incluido él), así que no hay otro candidato.",
+            f"the {len(comunes)} common ancestors are exactly the ancestors of {repo.nombre(base)} (itself "
+            "included), so there is no other candidate.",
+        )
+    elif modo == "padres":
+        antes, otro = repo.ultimo_merge
+        cabeza = repo.cabeza()
+        respuesta = len(commits[cabeza].padres)
+        avance = antes in _ancestros_dfs(commits, otro)
+        _exigir(respuesta == (len(commits[otro].padres) if avance else 2), "git padres: fast-forward mal clasificado")
+        consulta = "git log -1 --format=%p"
+        padres_txt = ", ".join(repo.nombre(p) for p in commits[cabeza].padres)
+        final = t(
+            idioma,
+            f"HEAD apunta a {repo.nombre(cabeza)}, cuyos padres son {padres_txt} → {respuesta}.",
+            f"HEAD points to {repo.nombre(cabeza)}, whose parents are {padres_txt} → {respuesta}.",
+        )
+        comprobacion = t(
+            idioma,
+            f"antes del último merge, {repo.nombre(antes)} {'era' if avance else 'no era'} ancestro de {repo.nombre(otro)}: "
+            + ("fast-forward, HEAD hereda los padres de ese commit." if avance
+               else "hacía falta un commit de merge, que siempre tiene dos padres."),
+            f"before the last merge, {repo.nombre(antes)} {'was' if avance else 'was not'} an ancestor of {repo.nombre(otro)}: "
+            + ("fast-forward, HEAD inherits that commit's parents." if avance
+               else "a merge commit was needed, and it always has two parents."),
+        )
+    elif modo == "head_tras_reset":
+        antes, saltos = repo.ultimo_reset
+        cabeza = repo.cabeza()
+        recorrido = [antes]
+        for _ in range(saltos):
+            recorrido.append(commits[recorrido[-1]].padres[0])
+        _exigir(recorrido[-1] == cabeza and cabeza in commits[antes].ancestros, "git reset: recorrido distinto")
+        _exigir(commits[cabeza].profundidad == commits[antes].profundidad - saltos, "git reset: profundidad")
+        respuesta = commits[cabeza].mensaje
+        consulta = "git log -1 --format=%s"
+        final = t(
+            idioma,
+            f"HEAD~{saltos} sigue el primer padre {saltos} vez/veces: {' → '.join(repo.nombre(c) for c in recorrido)}; "
+            f"HEAD queda en {repo.nombre(cabeza)}, cuyo mensaje es {respuesta}.",
+            f"HEAD~{saltos} follows the first parent {saltos} time(s): {' → '.join(repo.nombre(c) for c in recorrido)}; "
+            f"HEAD ends at {repo.nombre(cabeza)}, whose message is {respuesta}.",
+        )
+        comprobacion = t(
+            idioma,
+            f"en la cadena de primeros padres {repo.nombre(antes)} ocupa la posición {commits[antes].profundidad} "
+            f"desde la raíz y {repo.nombre(cabeza)} la {commits[cabeza].profundidad} = {commits[antes].profundidad} "
+            f"− {saltos}.",
+            f"on the first-parent chain {repo.nombre(antes)} is at position {commits[antes].profundidad} "
+            f"from the root and {repo.nombre(cabeza)} at {commits[cabeza].profundidad} = {commits[antes].profundidad} "
+            f"− {saltos}.",
+        )
+    else:
+        alcanzables = frozenset().union(*(commits[p].ancestros for p in ramas.values()))
+        _exigir(set(alcanzables) == set().union(*(_ancestros_dfs(commits, p) for p in ramas.values())), "git --all: DFS ≠ incremental")
+        perdidos = set(range(len(commits))) - alcanzables
+        if not perdidos and rng.random() < 0.7:
+            return None
+        respuesta = len(alcanzables)
+        consulta = "git rev-list --all --count"
+        puntas = ", ".join(f"{r} → {repo.nombre(ramas[r])}" for r in sorted(ramas))
+        final = t(
+            idioma,
+            f"Unión de lo alcanzable desde todas las ramas ({puntas}): {repo.nombres(alcanzables)} → {respuesta}.",
+            f"Union of what every branch reaches ({puntas}): {repo.nombres(alcanzables)} → {respuesta}.",
+        )
+        detalle = t(
+            idioma,
+            f" ({repo.nombres(perdidos)}, sustituidos o descartados)",
+            f" ({repo.nombres(perdidos)}, replaced or discarded)",
+        ) if perdidos else ""
+        comprobacion = t(
+            idioma,
+            f"se crearon {len(commits)} commits y {len(perdidos)} quedaron inalcanzables{detalle}: {len(commits)} "
+            f"− {len(perdidos)} = {respuesta}.",
+            f"{len(commits)} commits were created and {len(perdidos)} became unreachable{detalle}: {len(commits)} "
+            f"− {len(perdidos)} = {respuesta}.",
+        )
+    preguntas = {
+        "merge_base": t(
+            idioma,
+            f"¿Cuál es el mensaje del commit cuyo hash imprime al final `{consulta}`? Responde solo con el mensaje (por ejemplo, c4).",
+            f"What is the message of the commit whose hash `{consulta}` prints at the end? Answer with the message only (for example, c4).",
+        ),
+        "padres": t(
+            idioma,
+            f"Al final, ¿cuántos padres tiene el commit al que apunta HEAD (cuántos hashes imprime `{consulta}`)?",
+            f"At the end, how many parents does the commit HEAD points to have (how many hashes does `{consulta}` print)?",
+        ),
+        "head_tras_reset": t(
+            idioma,
+            f"¿Qué imprime al final `{consulta}` (el mensaje del commit al que apunta HEAD)?",
+            f"What does `{consulta}` print at the end (the message of the commit HEAD points to)?",
+        ),
+    }
+    pregunta = preguntas.get(modo, t(
+        idioma,
+        f"¿Qué número imprime al final `{consulta}`?",
+        f"What number does `{consulta}` print at the end?",
+    ))
+    bloque = _bloque("\n".join(repo.ordenes), "bash")
+    instruccion = t(
+        idioma,
+        "Se ejecutan estas órdenes en una carpeta vacía (todos los commits están vacíos y su mensaje "
+        f"sirve de nombre):\n\n{bloque}\n\n{pregunta}",
+        f"These commands run in an empty folder (every commit is empty and its message serves as its name):\n\n{bloque}\n\n{pregunta}",
+    )
+    metodo = t(
+        idioma,
+        "Recorro las órdenes manteniendo el grafo: cada commit guarda sus padres y cada rama es solo "
+        "un puntero a un commit. Rebase y cherry-pick crean commits nuevos con el mismo mensaje; los "
+        "marco con ' para distinguirlos del original.",
+        "I replay the commands while keeping the graph: every commit stores its parents and a branch "
+        "is just a pointer to a commit. Rebase and cherry-pick create new commits with the same message; "
+        "I mark them with ' to tell them apart from the original.",
+    )
+    pasos = metodo + "\n\n" + _enumerar(repo.eventos + [final]) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(respuesta), "git_estado")
+
+
+# --- 86. Sistemas de construcción: make, caché de Docker, dependencias y CI -------------------------
+
+MODULOS_C = ("util", "net", "parser", "log", "db", "io")
+CABECERAS_C = ("util.h", "net.h", "config.h", "log.h")
+PAQUETES = ("core", "utils", "log", "json", "http", "tls", "crypto", "zlib", "yaml", "cli", "auth", "db", "orm", "cache", "net", "cfg")
+JOBS_CI = ("lint", "typecheck", "build", "unit", "security", "docs", "integration", "migrate", "package", "e2e", "deploy", "smoke")
+
+
+def _hora_min(minutos: int) -> str:
+    return f"{minutos // 60:02d}:{minutos % 60:02d}"
+
+
+def _reglas_make(rng: random.Random) -> dict[str, list[str]]:
+    modulos = rng.sample(MODULOS_C, rng.randint(2, 4))
+    cabeceras = rng.sample(CABECERAS_C, rng.randint(2, 3))
+    reglas: dict[str, list[str]] = {}
+    if rng.random() < 0.6:
+        en_lib = sorted(rng.sample(modulos, rng.randint(2, len(modulos))))
+        reglas["app"] = ["main.o", *(f"{m}.o" for m in modulos if m not in en_lib), "libcore.a"]
+        reglas["tests"] = ["test.o", "libcore.a"]
+        reglas["libcore.a"] = [f"{m}.o" for m in en_lib]
+    else:
+        reglas["app"] = ["main.o", *(f"{m}.o" for m in modulos)]
+        reglas["tests"] = ["test.o", f"{rng.choice(modulos)}.o"]
+    reglas["main.o"] = ["main.c", *sorted(rng.sample(cabeceras, rng.randint(1, 2)))]
+    for modulo in modulos:
+        reglas[f"{modulo}.o"] = [f"{modulo}.c", *sorted(rng.sample(cabeceras, rng.randint(0, 2)))]
+    reglas["test.o"] = ["test.c", rng.choice(cabeceras)]
+    return reglas
+
+
+def _receta_make(objetivo: str, prerrequisitos: list[str]) -> str:
+    if objetivo.endswith(".o"):
+        return f"cc -c {prerrequisitos[0]} -o {objetivo}"
+    if objetivo.endswith(".a"):
+        return f"ar rcs {objetivo} {' '.join(prerrequisitos)}"
+    return f"cc -o {objetivo} {' '.join(prerrequisitos)}"
+
+
+def _make_recursivo(reglas: dict[str, list[str]], tiempo: dict[str, int], meta: str) -> dict[str, bool]:
+    """Algoritmo de make: primero se resuelven los prerrequisitos y luego se compara con ellos."""
+    rehacer: dict[str, bool] = {}
+
+    def visitar(objetivo: str) -> bool:
+        if objetivo not in reglas:
+            return False
+        if objetivo not in rehacer:
+            hijos = [visitar(p) for p in reglas[objetivo]]
+            rehacer[objetivo] = any(h or tiempo[p] > tiempo[objetivo] for h, p in zip(hijos, reglas[objetivo]))
+        return rehacer[objetivo]
+
+    visitar(meta)
+    return rehacer
+
+
+def _make_punto_fijo(reglas: dict[str, list[str]], tiempo: dict[str, int], meta: str) -> set[str]:
+    """Segundo camino: cierre de la meta y propagación iterativa desde los objetivos con un prerrequisito más nuevo."""
+    cierre, pendientes = set(), [meta]
+    while pendientes:
+        objetivo = pendientes.pop()
+        if objetivo in reglas and objetivo not in cierre:
+            cierre.add(objetivo)
+            pendientes.extend(reglas[objetivo])
+    sucios = {o for o in cierre if any(tiempo[p] > tiempo[o] for p in reglas[o])}
+    while True:
+        nuevos = {o for o in cierre if o not in sucios and any(p in sucios for p in reglas[o])}
+        if not nuevos:
+            return sucios
+        sucios |= nuevos
+
+
+def _make_reconstruir(rng: random.Random, idioma: str) -> tuple[str, str, str, int] | None:
+    reglas = _reglas_make(rng)
+    fuentes = sorted({p for pre in reglas.values() for p in pre if p not in reglas})
+    tiempo: dict[str, int] = {}
+    reloj = 9 * 60 + rng.randint(0, 90)
+    for fuente in rng.sample(fuentes, len(fuentes)):
+        reloj += rng.randint(1, 5)
+        tiempo[fuente] = reloj
+    binarios = ["app", "tests"]
+    rng.shuffle(binarios)
+    for objetivo in [o for o in reglas if o.endswith(".o")] + [o for o in reglas if o.endswith(".a")] + binarios:
+        reloj += rng.randint(1, 3)
+        tiempo[objetivo] = reloj
+    editados = sorted(rng.sample(fuentes, rng.randint(1, 2)))
+    for fuente in rng.sample(editados, len(editados)):
+        reloj += rng.randint(2, 9)
+        tiempo[fuente] = reloj
+    rehacer = _make_recursivo(reglas, tiempo, "app")
+    rehechos = {o for o, r in rehacer.items() if r}
+    _exigir(rehechos == _make_punto_fijo(reglas, tiempo, "app"), "make: recursivo ≠ punto fijo")
+    afectados = set(editados)
+    for objetivo in [o for o in reglas if o.endswith(".o")] + [o for o in reglas if o.endswith(".a")] + binarios:
+        if any(p in afectados for p in reglas[objetivo]):
+            afectados.add(objetivo)
+    _exigir(rehechos == afectados & set(rehacer), "make: propagación hacia delante distinta")
+    respuesta = len(rehechos)
+    if respuesta == 0 and rng.random() < 0.7:
+        return None
+    makefile = "\n\n".join(f"{o}: {' '.join(p)}\n\t{_receta_make(o, p)}" for o, p in reglas.items())
+    horas = "\n".join(f"{nombre:<10} {_hora_min(tiempo[nombre])}" for nombre in sorted(tiempo))
+    instruccion = t(
+        idioma,
+        f"Este es el `Makefile` de un proyecto en C:\n\n{_bloque(makefile, 'makefile')}\n\nHoras de "
+        "última modificación de los archivos (todos existen):\n\n"
+        f"{_bloque(horas, 'text')}\n\n¿Cuántos objetivos reconstruye `make app`, es decir, cuántas recetas ejecuta?",
+        f"This is the `Makefile` of a C project:\n\n{_bloque(makefile, 'makefile')}\n\nLast modification "
+        "times of the files (all of them exist):\n\n"
+        f"{_bloque(horas, 'text')}\n\nHow many targets does `make app` rebuild, that is, how many recipes does it run?",
+    )
+    lineas = []
+    for objetivo in [o for o in rehacer if o.endswith(".o")] + [o for o in rehacer if not o.endswith(".o")]:
+        nuevos = [p for p in reglas[objetivo] if tiempo[p] > tiempo[objetivo]]
+        rehechos_previos = [p for p in reglas[objetivo] if rehacer.get(p)]
+        cabecera = f"{objetivo} ({_hora_min(tiempo[objetivo])}): "
+        if nuevos:
+            lista = ", ".join(f"{p} ({_hora_min(tiempo[p])})" for p in nuevos)
+            lineas.append(cabecera + t(
+                idioma,
+                f"prerrequisito(s) más nuevo(s): {lista} → se reconstruye.",
+                f"newer prerequisite(s): {lista} → rebuilt.",
+            ))
+        elif rehechos_previos:
+            lineas.append(cabecera + t(
+                idioma,
+                f"prerrequisito(s) recién reconstruido(s): {', '.join(rehechos_previos)} → se reconstruye.",
+                f"just-rebuilt prerequisite(s): {', '.join(rehechos_previos)} → rebuilt.",
+            ))
+        else:
+            lineas.append(cabecera + t(
+                idioma,
+                "todos sus prerrequisitos son más antiguos → al día.",
+                "all its prerequisites are older → up to date.",
+            ))
+    rehechos_txt = ", ".join(sorted(rehechos)) or t(idioma, "ninguna", "none")
+    objetivos_txt = ", ".join(sorted(rehechos)) or t(idioma, "ninguno", "none")
+    lineas.append(t(idioma, f"Recetas ejecutadas: {rehechos_txt} → {respuesta}.", f"Recipes run: {rehechos_txt} → {respuesta}."))
+    metodo = t(
+        idioma,
+        "make parte de app y resuelve primero los prerrequisitos en profundidad: un objetivo se rehace "
+        "si algún prerrequisito es más nuevo que él o si se acaba de rehacer (su hora pasa a ser ahora). "
+        "tests no se pide, así que no se mira.",
+        "make starts from app and resolves the prerequisites depth-first: a target is remade if any "
+        "prerequisite is newer than it or was just remade (its time becomes now). tests is not requested, "
+        "so it is not looked at.",
+    )
+    fuera = sorted((afectados - set(editados)) - rehechos)
+    nota = t(
+        idioma,
+        f" (también afectados, pero app no los necesita: {', '.join(fuera)})",
+        f" (also affected, but not needed by app: {', '.join(fuera)})",
+    ) if fuera else ""
+    comprobacion = t(
+        idioma,
+        f"editados después de la última compilación: {', '.join(editados)}; propagando hacia delante, "
+        f"los objetivos de app que dependen de ellos son {objetivos_txt}: {respuesta}{nota}.",
+        f"edited after the last build: {', '.join(editados)}; propagating forward, the targets of app "
+        f"that depend on them are {objetivos_txt}: {respuesta}{nota}.",
+    )
+    return instruccion, metodo + "\n\n" + _enumerar(lineas), comprobacion, respuesta
+
+
+def _ignorado_docker(archivo: str, patrones: list[str]) -> bool:
+    for patron in patrones:
+        if patron.endswith("/"):
+            coincide = archivo.startswith(patron)
+        elif patron.startswith("*"):
+            coincide = archivo.endswith(patron[1:])
+        else:
+            coincide = archivo == patron
+        if coincide:
+            return True
+    return False
+
+
+def _copia_incluye(fuentes: tuple[str, ...], archivo: str) -> bool:
+    return any(f == "." or (archivo.startswith(f) if f.endswith("/") else archivo == f) for f in fuentes)
+
+
+def _dockerfile_aleatorio(rng: random.Random) -> tuple[str, list[tuple[str, tuple[str, ...]]], list[str], list[str]]:
+    if rng.random() < 0.5:
+        base, manifiestos = "python:3.12-slim", ("requirements.txt",)
+        instalar, construir = "pip install --no-cache-dir -r requirements.txt", "python -m compileall -q src"
+        archivos = ["requirements.txt", "src/app.py", "src/utils/helpers.py", "config/settings.yaml", "README.md", "tests/test_app.py"]
+        extra, ignorables, entorno = "config/", ["tests/", "*.md"], "ENV PYTHONUNBUFFERED=1"
+    else:
+        base, manifiestos, instalar, construir = "node:20-alpine", ("package.json", "package-lock.json"), "npm ci", "npm run build"
+        archivos = [
+                "package.json", "package-lock.json", "src/index.js", "src/components/boton.js",
+            "public/index.html", "README.md", "test/app.test.js",
+        ]
+        extra, ignorables, entorno = "public/", ["test/", "*.md"], "ENV NODE_ENV=production"
+    pasos: list[tuple[str, tuple[str, ...]]] = [("WORKDIR /app", ())]
+    if rng.random() < 0.5:
+        pasos.append((entorno, ()))
+    if rng.random() < 0.65:
+        pasos += [(f"COPY {' '.join(manifiestos)} ./", manifiestos), (f"RUN {instalar}", ())]
+        if rng.random() < 0.6:
+            pasos.append((f"COPY {extra} ./{extra}", (extra,)))
+        pasos.append(("COPY . .", (".",)) if rng.random() < 0.5 else ("COPY src/ ./src/", ("src/",)))
+    else:
+        pasos += [("COPY . .", (".",)), (f"RUN {instalar}", ())]
+    if rng.random() < 0.6:
+        pasos.append((f"RUN {construir}", ()))
+    patrones = sorted(rng.sample(ignorables, rng.randint(0, 2)))
+    return base, pasos, patrones, archivos
+
+
+def _docker_capas(rng: random.Random, idioma: str) -> tuple[str, str, str, int] | None:
+    base, pasos_df, patrones, archivos = _dockerfile_aleatorio(rng)
+    archivo = rng.choice(archivos)
+    ignorado = _ignorado_docker(archivo, patrones)
+    total = len(pasos_df)
+    primero = next((i for i, (_, fuentes) in enumerate(pasos_df) if not ignorado and _copia_incluye(fuentes, archivo)), total)
+    rehechos_formula = total - primero
+    cache_valida, reutilizados, rehechos, lineas = True, 0, 0, []
+    for numero, (texto, fuentes) in enumerate(pasos_df, 2):
+        cambia = bool(fuentes) and not ignorado and _copia_incluye(fuentes, archivo)
+        if cache_valida and not cambia:
+            reutilizados += 1
+            motivo = t(
+                idioma,
+                "copia los mismos archivos → caché.",
+                "copies the same files → cache.",
+            ) if fuentes else t(idioma, "misma instrucción → caché.", "same instruction → cache.")
+            lineas.append(f"{numero}. `{texto}`: {motivo}")
+            continue
+        motivo = t(
+            idioma,
+            f"copia {archivo}, que cambió → se rehace.",
+            f"copies {archivo}, which changed → rebuilt.",
+        ) if cache_valida else t(
+            idioma,
+            "un paso anterior ya falló la caché → se rehace.",
+            "an earlier step already missed the cache → rebuilt.",
+        )
+        cache_valida = False
+        rehechos += 1
+        lineas.append(f"{numero}. `{texto}`: {motivo}")
+    _exigir(rehechos == rehechos_formula and reutilizados + rehechos == total, "docker: simulación ≠ fórmula")
+    preguntar_rehechos = rng.random() < 0.6
+    if rehechos == 0 and not preguntar_rehechos:
+        return None
+    respuesta = rehechos if preguntar_rehechos else reutilizados
+    bloque_df = _bloque("\n".join([f"FROM {base}"] + [texto for texto, _ in pasos_df]), "dockerfile")
+    bloque_ignore = _bloque("\n".join(patrones), "text")
+    ignore = t(
+        idioma,
+        f"El `.dockerignore` contiene:\n\n{bloque_ignore}",
+        f"The `.dockerignore` contains:\n\n{bloque_ignore}",
+    ) if patrones else t(idioma, "No hay `.dockerignore`.", "There is no `.dockerignore`.")
+    que = t(
+        idioma,
+        "se reconstruyen",
+        "are rebuilt",
+    ) if preguntar_rehechos else t(idioma, "se reutilizan de la caché", "are reused from the cache")
+    instruccion = t(
+        idioma,
+        f"Este `Dockerfile` ya se construyó una vez y la caché de capas está completa:\n\n{bloque_df}\n\n{ignore}\n\n"
+        f"Ahora solo cambia el contenido de `{archivo}` y se vuelve a ejecutar `docker build`. Contando "
+        f"como paso cada instrucción posterior a FROM, ¿cuántos pasos {que}?",
+        f"This `Dockerfile` was already built once and the layer cache is complete:\n\n{bloque_df}\n\n{ignore}\n\n"
+        f"Now only the contents of `{archivo}` change and `docker build` runs again. Counting every "
+        f"instruction after FROM as a step, how many steps {que}?",
+    )
+    metodo = t(
+        idioma,
+        "La caché se recorre en orden: un paso se reutiliza si su instrucción es la misma y, en un "
+        "COPY, si los archivos copiados no cambiaron. En cuanto un paso falla la caché, todos los siguientes "
+        "se rehacen."
+        + (f" {archivo} está excluido por el .dockerignore, así que no entra en el contexto de construcción." if ignorado else ""),
+        "The cache is walked in order: a step is reused if its instruction is the same and, for a COPY, "
+        "if the copied files did not change. As soon as one step misses the cache, every later step "
+        "is rebuilt."
+        + (f" {archivo} is excluded by .dockerignore, so it is not part of the build context." if ignorado else ""),
+    )
+    lineas.append(t(idioma, f"Reutilizados: {reutilizados}; reconstruidos: {rehechos}.", f"Reused: {reutilizados}; rebuilt: {rehechos}."))
+    if primero < total:
+        comprobacion = t(
+            idioma,
+            f"el primer paso que copia {archivo} es el {primero + 2} (contando FROM como 1); se rehacen "
+            f"los {total} − {primero} = {rehechos_formula} pasos desde ahí y se reutilizan los {primero} "
+            f"anteriores ({reutilizados} + {rehechos} = {total}).",
+            f"the first step that copies {archivo} is number {primero + 2} (counting FROM as 1); the "
+            f"{total} − {primero} = {rehechos_formula} steps from there are rebuilt and the {primero} "
+            f"before it are reused ({reutilizados} + {rehechos} = {total}).",
+        )
+    else:
+        comprobacion = t(
+            idioma,
+            f"ningún COPY llega a ver el cambio de {archivo}, así que los {total} pasos salen de la caché.",
+            f"no COPY ever sees the change to {archivo}, so all {total} steps come from the cache.",
+        )
+    return instruccion, metodo + "\n\n" + "\n".join(lineas), comprobacion, respuesta
+
+
+def _cierre_bfs(dependencias: dict[str, list[str]], raiz: str) -> list[str]:
+    orden, cola, i = [raiz], [raiz], 0
+    while i < len(cola):
+        for dep in dependencias[cola[i]]:
+            if dep not in orden:
+                orden.append(dep)
+                cola.append(dep)
+        i += 1
+    return orden
+
+
+def _cierre_iterativo(dependencias: dict[str, list[str]], raiz: str) -> tuple[set[str], list[int]]:
+    conjunto, tamanos = {raiz}, [1]
+    while True:
+        nuevo = conjunto | {d for p in conjunto for d in dependencias[p]}
+        if nuevo == conjunto:
+            return conjunto, tamanos
+        conjunto = nuevo
+        tamanos.append(len(conjunto))
+
+
+def _deps_transitivas(rng: random.Random, idioma: str) -> tuple[str, str, str, int] | None:
+    nombres = rng.sample(PAQUETES, rng.randint(8, 11))
+    dependencias = {n: sorted(rng.sample(nombres[:i], min(i, rng.choice((0, 1, 1, 2, 2, 3))))) for i, n in enumerate(nombres)}
+    objetivo = rng.choice(nombres[len(nombres) // 2 :])
+    orden = _cierre_bfs(dependencias, objetivo)
+    conjunto, tamanos = _cierre_iterativo(dependencias, objetivo)
+    _exigir(set(orden) == conjunto and len(orden) == len(conjunto), "deps: BFS ≠ cierre iterativo")
+    if len(orden) < 4:
+        return None
+    instalados: set[str] = set()
+    previo = None
+    if rng.random() < 0.4:
+        previo = rng.choice([n for n in nombres if n != objetivo and n not in dependencias[objetivo]])
+        instalados = set(_cierre_bfs(dependencias, previo))
+        if not instalados & conjunto or conjunto <= instalados:
+            return None
+    nuevos = [p for p in orden if p not in instalados]
+    respuesta = len(nuevos)
+    listado = "\n".join(f"{n}: {', '.join(dependencias[n]) or t(idioma, '(ninguna)', '(none)')}" for n in sorted(nombres))
+    contexto = t(
+        idioma,
+        f" Ya está instalado `{previo}` con todas sus dependencias." if previo else " El entorno está vacío.",
+        f" `{previo}` is already installed with all its dependencies." if previo else " The environment is empty.",
+    )
+    instruccion = t(
+        idioma,
+        f"Dependencias directas de cada paquete de un registro privado:\n\n{_bloque(listado, 'text')}\n\n{contexto.strip()} "
+        f"¿Cuántos paquetes en total instala `instalar {objetivo}` (contando {objetivo})? Cada paquete "
+        "se instala una sola vez.",
+        f"Direct dependencies of each package in a private registry:\n\n{_bloque(listado, 'text')}\n\n{contexto.strip()} "
+        f"How many packages in total does `install {objetivo}` install (counting {objetivo})? Each package "
+        "is installed only once.",
+    )
+    lineas = []
+    for paquete in orden:
+        hijos = [d for d in dependencias[paquete]]
+        lineas.append(t(
+            idioma,
+            f"{paquete} → {', '.join(hijos) or 'sin dependencias'}",
+            f"{paquete} → {', '.join(hijos) or 'no dependencies'}",
+        ))
+    lineas.append(t(
+        idioma,
+        f"Cierre de {objetivo} (sin repetir los compartidos): {', '.join(orden)} → {len(orden)}.",
+        f"Closure of {objetivo} (shared ones counted once): {', '.join(orden)} → {len(orden)}.",
+    ))
+    if previo:
+        ya = [p for p in orden if p in instalados]
+        lineas.append(t(
+            idioma,
+            f"Ya presentes por {previo}: {', '.join(ya)}; faltan {len(orden)} − {len(ya)} = {respuesta}.",
+            f"Already present through {previo}: {', '.join(ya)}; {len(orden)} − {len(ya)} = {respuesta} are missing.",
+        ))
+    metodo = t(
+        idioma,
+        "Recorro el grafo en anchura desde el paquete pedido y marco cada paquete al verlo por primera "
+        "vez, así una dependencia compartida (un diamante) solo cuenta una vez.",
+        "I walk the graph breadth-first from the requested package and mark each package the first "
+        "time I see it, so a shared dependency (a diamond) counts only once.",
+    )
+    rondas = " → ".join(map(str, tamanos))
+    comprobacion = t(
+        idioma,
+        f"cierre por rondas (añadir las dependencias de todo lo que ya está): {rondas}, estable en {len(conjunto)} "
+        "paquetes" + (f"; quitando {len(conjunto) - respuesta} ya instalado(s) quedan {respuesta}." if previo else "."),
+        f"closure by rounds (add the dependencies of everything already in): {rondas}, stable at {len(conjunto)} "
+        "packages" + (f"; removing {len(conjunto) - respuesta} already installed leaves {respuesta}." if previo else "."),
+    )
+    return instruccion, metodo + "\n\n" + _enumerar(lineas), comprobacion, respuesta
+
+
+def _caminos_ci(necesita: dict[str, list[str]], job: str) -> list[list[str]]:
+    if not necesita[job]:
+        return [[job]]
+    return [camino + [job] for previo in necesita[job] for camino in _caminos_ci(necesita, previo)]
+
+
+def _etapas_ci(rng: random.Random, idioma: str) -> tuple[str, str, str, int] | None:
+    jobs = sorted(rng.sample(JOBS_CI, rng.randint(6, 9)), key=JOBS_CI.index)
+    duracion = {j: rng.randint(1, 15) for j in jobs}
+    raices = rng.randint(1, 2)
+    necesita = {j: (sorted(rng.sample(jobs[:i], min(i, rng.choice((1, 1, 2, 2, 3))))) if i >= raices else []) for i, j in enumerate(jobs)}
+    medir_tiempo = rng.random() < 0.6
+    peso = (lambda j: duracion[j]) if medir_tiempo else (lambda j: 1)
+    mejor: dict[str, int] = {}
+    previo_de: dict[str, str] = {}
+    lineas = []
+    for job in jobs:
+        anteriores = necesita[job]
+        base = max((mejor[p] for p in anteriores), default=0)
+        mejor[job] = base + peso(job)
+        if anteriores:
+            elegido = max(anteriores, key=lambda p: (mejor[p], -jobs.index(p)))
+            previo_de[job] = elegido
+            lineas.append(f"{job}: max({', '.join(f'{p} = {mejor[p]}' for p in anteriores)}) + {peso(job)} = {mejor[job]}")
+        else:
+            lineas.append(f"{job}: " + t(idioma, f"sin needs → {mejor[job]}", f"no needs → {mejor[job]}"))
+    respuesta = max(mejor.values())
+    caminos = [c for j in jobs for c in _caminos_ci(necesita, j)]
+    _exigir(respuesta == max(sum(peso(j) for j in c) for c in caminos), "ci: DP ≠ fuerza bruta")
+    final = max(jobs, key=lambda j: (mejor[j], -jobs.index(j)))
+    critico = [final]
+    while critico[-1] in previo_de:
+        critico.append(previo_de[critico[-1]])
+    critico.reverse()
+    _exigir(sum(peso(j) for j in critico) == respuesta, "ci: camino crítico reconstruido")
+    bloques_job = []
+    for job in jobs:
+        needs = f"\n    needs: [{', '.join(necesita[job])}]" if necesita[job] else ""
+        bloques_job.append(f"  {job}:  # {duracion[job]} min{needs}\n    runs-on: ubuntu-latest")
+    bloque_yaml = _bloque("jobs:\n" + "\n".join(bloques_job), "yaml")
+    if medir_tiempo:
+        pregunta = t(
+            idioma,
+            "Con ejecutores ilimitados y sin esperas de cola, ¿cuántos minutos tarda como mínimo el pipeline completo?",
+            "With unlimited runners and no queueing, how many minutes does the whole pipeline take at minimum?",
+        )
+    else:
+        pregunta = t(
+            idioma,
+            "Ignorando las duraciones, ¿cuál es el número mínimo de etapas secuenciales (oleadas de jobs en paralelo) "
+            "necesarias para ejecutar todo el pipeline?",
+            "Ignoring the durations, what is the minimum number of sequential stages (waves of parallel jobs) "
+            "needed to run the whole pipeline?",
+        )
+    instruccion = t(
+        idioma,
+        f"Un workflow de CI (estilo GitHub Actions; el comentario indica la duración de cada job):\n\n{bloque_yaml}\n\n{pregunta}",
+        f"A CI workflow (GitHub Actions style; the comment gives each job's duration):\n\n{bloque_yaml}\n\n{pregunta}",
+    )
+    metodo = t(
+        idioma,
+        "Un job empieza cuando terminan todos sus needs, así que el pipeline dura lo que su camino "
+        "más largo. Programación dinámica en orden topológico: valor(job) = max(valor de sus needs) + "
+        + ("su duración." if medir_tiempo else "1 (una etapa más)."),
+        "A job starts when all its needs finish, so the pipeline lasts as long as its longest path. "
+        "Dynamic programming in topological order: value(job) = max(value of its needs) + "
+        + ("its duration." if medir_tiempo else "1 (one more stage)."),
+    )
+    lineas.append(t(idioma, f"Máximo: {respuesta}, por {' → '.join(critico)}.", f"Maximum: {respuesta}, along {' → '.join(critico)}."))
+    suma = " + ".join(str(peso(j)) for j in critico)
+    comprobacion = t(
+        idioma,
+        f"enumerando los {len(caminos)} caminos que parten de un job sin needs, el más largo es {' → '.join(critico)} "
+        f"= {suma} = {respuesta}.",
+        f"enumerating the {len(caminos)} paths that start at a job without needs, the longest is {' → '.join(critico)} "
+        f"= {suma} = {respuesta}.",
+    )
+    return instruccion, metodo + "\n\n" + _enumerar(lineas), comprobacion, respuesta
+
+
+def sistema_construccion(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("make_reconstruir", "docker_capas", "deps_transitivas", "etapas_ci"))
+    generador = {
+        "make_reconstruir": _make_reconstruir,
+        "docker_capas": _docker_capas,
+        "deps_transitivas": _deps_transitivas,
+        "etapas_ci": _etapas_ci,
+    }[modo]
+    resultado = generador(rng, idioma)
+    if resultado is None:
+        return None
+    instruccion, desarrollo, comprobacion, respuesta = resultado
+    pasos = desarrollo + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(respuesta), "sistema_construccion")
+
+
+# --- 87. Hashing consistente en un anillo -----------------------------------------------------------
+
+
+def _dueno_bisect(posiciones: list[tuple[int, str]], punto: int) -> str:
+    """Primer nodo en sentido horario (posición ≥ punto), con vuelta al principio del anillo."""
+
+    indice = bisect.bisect_left([p for p, _ in posiciones], punto)
+    return posiciones[indice % len(posiciones)][1]
+
+
+def _dueno_fuerza_bruta(posiciones: list[tuple[int, str]], punto: int, tamano: int) -> str:
+    return min(posiciones, key=lambda par: ((par[0] - punto) % tamano, par[0]))[1]
+
+
+def _posiciones_distintas(rng: random.Random, tamano: int, cuantas: int, ocupadas: set[int]) -> list[int]:
+    libres = [p for p in range(tamano) if p not in ocupadas]
+    return rng.sample(libres, cuantas)
+
+
+def hashing_consistente(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("propietario", "mover_al_anadir", "mover_al_quitar", "por_nodo", "virtuales"))
+    tamano = rng.choice((360, 1000))
+    n_fisicos = rng.randint(3, 5) if modo != "virtuales" else rng.randint(2, 3)
+    replicas = rng.randint(2, 3) if modo == "virtuales" else 1
+    nodos = [f"n{i}" for i in range(1, n_fisicos + 1)]
+    puntos = _posiciones_distintas(rng, tamano, n_fisicos * replicas, set())
+    posiciones = sorted((puntos[i], nodos[i % n_fisicos]) for i in range(len(puntos)))
+    n_claves = rng.randint(6, 10)
+    claves = {f"k{i}": p for i, p in enumerate(_posiciones_distintas(rng, tamano, n_claves, set(puntos)), 1)}
+    duenos = {k: _dueno_bisect(posiciones, p) for k, p in claves.items()}
+    _exigir(all(duenos[k] == _dueno_fuerza_bruta(posiciones, p, tamano) for k, p in claves.items()), "hashing: bisect ≠ fuerza bruta")
+    if modo == "virtuales":
+        texto_nodos = "; ".join(f"{n} → {', '.join(str(p) for p, m in posiciones if m == n)}" for n in nodos)
+        texto_nodos = t(
+            idioma,
+            f"Cada nodo físico tiene {replicas} nodos virtuales en estas posiciones: {texto_nodos}.",
+            f"Each physical node has {replicas} virtual nodes at these positions: {texto_nodos}.",
+        )
+    else:
+        texto_nodos = t(
+            idioma,
+            "Nodos: ",
+            "Nodes: ",
+        ) + ", ".join(f"{n} {t(idioma, 'en', 'at')} {p}" for p, n in sorted(posiciones, key=lambda par: par[1])) + "."
+    texto_claves = t(idioma, "Claves: ", "Keys: ") + ", ".join(f"{k} {t(idioma, 'en', 'at')} {p}" for k, p in claves.items()) + "."
+    regla = t(
+        idioma,
+        f"Un anillo de hashing consistente tiene las posiciones 0 a {tamano - 1}. Cada clave la sirve "
+        "el primer nodo que se encuentra avanzando en sentido horario (posición mayor o igual que la "
+        f"de la clave; tras {tamano - 1} se vuelve a 0).",
+        f"A consistent hashing ring has positions 0 to {tamano - 1}. Each key is served by the first "
+        f"node found moving clockwise (position greater than or equal to the key's; after {tamano - 1} "
+        "it wraps to 0).",
+    )
+    orden_anillo = ", ".join(f"{p} ({n})" for p, n in posiciones)
+    lineas = [t(idioma, f"Nodos ordenados por posición: {orden_anillo}.", f"Nodes sorted by position: {orden_anillo}.")]
+    if modo == "propietario" or (modo == "virtuales" and rng.random() < 0.4):
+        clave = rng.choice(sorted(claves))
+        punto = claves[clave]
+        respuesta = duenos[clave]
+        siguientes = [par for par in posiciones if par[0] >= punto]
+        if siguientes:
+            lineas.append(t(
+                idioma,
+                f"{clave} está en {punto}; la primera posición ≥ {punto} es {siguientes[0][0]} ({respuesta}).",
+                f"{clave} is at {punto}; the first position ≥ {punto} is {siguientes[0][0]} ({respuesta}).",
+            ))
+        else:
+            lineas.append(t(
+                idioma,
+                f"{clave} está en {punto}; no hay ninguna posición ≥ {punto}, así que se da la vuelta: "
+                f"{posiciones[0][0]} ({respuesta}).",
+                f"{clave} is at {punto}; no position is ≥ {punto}, so it wraps around: {posiciones[0][0]} ({respuesta}).",
+            ))
+        pregunta = t(
+            idioma,
+            f"¿Qué nodo físico sirve la clave {clave}? Responde con su nombre (por ejemplo, n2).",
+            f"Which physical node serves key {clave}? Answer with its name (for example, n2).",
+        )
+        distancias = ", ".join(f"{n}@{p} = {(p - punto) % tamano}" for p, n in posiciones)
+        comprobacion = t(
+            idioma,
+            f"distancias en sentido horario desde {punto}: {distancias}; la mínima es la de {respuesta}.",
+            f"clockwise distances from {punto}: {distancias}; the smallest belongs to {respuesta}.",
+        )
+    elif modo in ("por_nodo", "virtuales"):
+        nodo = rng.choice(nodos)
+        suyas = sorted((k for k in claves if duenos[k] == nodo), key=lambda k: claves[k])
+        respuesta = len(suyas)
+        for p, n in posiciones:
+            if n != nodo:
+                continue
+            anterior = posiciones[posiciones.index((p, n)) - 1][0]
+            en_arco = [k for k in claves if (claves[k] - anterior - 1) % tamano < (p - anterior) % tamano]
+            lineas.append(t(
+                idioma,
+                f"{nodo} en {p} cubre el arco ({anterior}, {p}]: {', '.join(en_arco) or 'ninguna clave'}.",
+                f"{nodo} at {p} covers the arc ({anterior}, {p}]: {', '.join(en_arco) or 'no keys'}.",
+            ))
+        lineas.append(t(idioma, f"Total de {nodo}: {respuesta}.", f"Total for {nodo}: {respuesta}."))
+        pregunta = t(idioma, f"¿Cuántas de las {n_claves} claves sirve {nodo}?", f"How many of the {n_claves} keys does {nodo} serve?")
+        reparto = ", ".join(f"{n} = {sum(1 for k in claves if duenos[k] == n)}" for n in nodos)
+        comprobacion = t(
+            idioma,
+            f"asignando cada clave por separado: {reparto}; suman {n_claves}.",
+            f"assigning each key separately: {reparto}; they add up to {n_claves}.",
+        )
+        _exigir(sum(1 for k in claves if duenos[k] == nodo) == respuesta, "hashing: recuento por nodo")
+    elif modo == "mover_al_anadir":
+        nuevo = f"n{n_fisicos + 1}"
+        punto_nuevo = _posiciones_distintas(rng, tamano, 1, set(puntos) | set(claves.values()))[0]
+        despues = sorted(posiciones + [(punto_nuevo, nuevo)])
+        movidas = [k for k in claves if _dueno_bisect(despues, claves[k]) != duenos[k]]
+        _exigir(movidas == [k for k in claves if _dueno_fuerza_bruta(despues, claves[k], tamano) != duenos[k]], "hashing: añadir")
+        anterior = despues[despues.index((punto_nuevo, nuevo)) - 1][0]
+        en_arco = [k for k in claves if (claves[k] - anterior - 1) % tamano < (punto_nuevo - anterior) % tamano]
+        _exigir(en_arco == movidas, "hashing: el arco del nodo nuevo no coincide con las claves movidas")
+        if not movidas and rng.random() < 0.7:
+            return None
+        respuesta = len(movidas)
+        cedente = _dueno_bisect(posiciones, punto_nuevo)
+        lineas.append(t(
+            idioma,
+            f"{nuevo} en {punto_nuevo} queda entre la posición {anterior} y la siguiente, que es de {cedente}: solo "
+            f"cambian las claves del arco ({anterior}, {punto_nuevo}].",
+            f"{nuevo} at {punto_nuevo} sits between position {anterior} and the next one, which belongs to {cedente}: only "
+            f"keys in the arc ({anterior}, {punto_nuevo}] change.",
+        ))
+        lineas.append(t(
+            idioma,
+            f"Claves en ese arco: {', '.join(f'{k} ({claves[k]})' for k in movidas) or 'ninguna'} → {respuesta}.",
+            f"Keys in that arc: {', '.join(f'{k} ({claves[k]})' for k in movidas) or 'none'} → {respuesta}.",
+        ))
+        pregunta = t(
+            idioma,
+            f"Se añade un nodo {nuevo} en la posición {punto_nuevo}. ¿Cuántas de las {n_claves} claves cambian de nodo?",
+            f"A node {nuevo} is added at position {punto_nuevo}. How many of the {n_claves} keys move to a different node?",
+        )
+        comprobacion = t(
+            idioma,
+            f"recalculando el dueño de las {n_claves} claves con y sin {nuevo}, cambian {respuesta}, "
+            f"y todas pasan de {cedente} a {nuevo}.",
+            f"recomputing the owner of all {n_claves} keys with and without {nuevo}, {respuesta} change, "
+            f"all of them from {cedente} to {nuevo}.",
+        )
+        _exigir(all(duenos[k] == cedente for k in movidas), "hashing: las claves movidas no venían del sucesor")
+    else:
+        quitado = rng.choice(nodos)
+        despues = [par for par in posiciones if par[1] != quitado]
+        movidas = [k for k in claves if _dueno_bisect(despues, claves[k]) != duenos[k]]
+        _exigir(movidas == [k for k in claves if duenos[k] == quitado], "hashing: quitar")
+        if not movidas and rng.random() < 0.7:
+            return None
+        respuesta = len(movidas)
+        heredero = _dueno_bisect(despues, {n: p for p, n in posiciones}[quitado])
+        lineas.append(t(
+            idioma,
+            f"Al quitar {quitado} solo se mueven sus claves; las demás siguen encontrando el mismo nodo.",
+            f"Removing {quitado} only moves its own keys; the rest still find the same node.",
+        ))
+        lineas.append(t(
+            idioma,
+            f"Claves de {quitado}: {', '.join(f'{k} ({claves[k]})' for k in movidas)} → {respuesta}; pasan a {heredero}."
+            if movidas else f"{quitado} no sirve ninguna clave → 0.",
+            f"Keys of {quitado}: {', '.join(f'{k} ({claves[k]})' for k in movidas)} → {respuesta}; they go to {heredero}."
+            if movidas else f"{quitado} serves no key → 0.",
+        ))
+        pregunta = t(
+            idioma,
+            f"Se retira el nodo {quitado}. ¿Cuántas de las {n_claves} claves cambian de nodo?",
+            f"Node {quitado} is removed. How many of the {n_claves} keys move to a different node?",
+        )
+        comprobacion = t(
+            idioma,
+            f"recalculando el dueño de cada clave sin {quitado} por distancia mínima en sentido horario, "
+            f"cambian exactamente {respuesta}.",
+            f"recomputing each key's owner without {quitado} by minimum clockwise distance, exactly {respuesta} change.",
+        )
+        cambian = sum(1 for k in claves if _dueno_fuerza_bruta(despues, claves[k], tamano) != duenos[k])
+        _exigir(cambian == respuesta, "hashing: quitar (fuerza bruta)")
+    instruccion = f"{regla} {texto_nodos} {texto_claves} {pregunta}"
+    metodo = t(
+        idioma,
+        "Ordeno las posiciones de los nodos y, para cada clave, busco la primera posición mayor o igual "
+        "(búsqueda binaria), con vuelta al principio si no la hay.",
+        "I sort the node positions and, for each key, look for the first position greater than or equal "
+        "to it (binary search), wrapping to the start if there is none.",
+    )
+    pasos = metodo + "\n\n" + _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(respuesta), "hashing_consistente")
+
+
+# --- 88. Relojes lógicos de Lamport y vectoriales ---------------------------------------------------
+
+LETRAS_PROCESO = ("a", "b", "c")
+
+
+@dataclass(frozen=True)
+class _EventoDistribuido:
+    nombre: str
+    proceso: int
+    tipo: str
+    mensaje: str
+    otro: int
+
+
+def _historia_distribuida(rng: random.Random) -> list[_EventoDistribuido] | None:
+    """Intercala eventos de P1..P3; cada recepción corresponde a un envío anterior y al final se entregan los pendientes."""
+    eventos: list[_EventoDistribuido] = []
+    cuenta = [0, 0, 0]
+    pendientes: list[tuple[str, int, int]] = []
+    objetivo, n_mensajes = rng.randint(8, 11), 0
+
+    def anadir(proceso: int, tipo: str, mensaje: str = "", otro: int = -1) -> None:
+        cuenta[proceso] += 1
+        eventos.append(_EventoDistribuido(f"{LETRAS_PROCESO[proceso]}{cuenta[proceso]}", proceso, tipo, mensaje, otro))
+
+    while len(eventos) < objetivo or pendientes:
+        if len(eventos) >= objetivo:
+            mensaje, origen, destino = pendientes.pop(0)
+            anadir(destino, "recibe", mensaje, origen)
+            continue
+        proceso = rng.randrange(3)
+        mios = [m for m in pendientes if m[2] == proceso]
+        azar = rng.random()
+        if mios and azar < 0.5:
+            elegido = rng.choice(mios)
+            pendientes.remove(elegido)
+            anadir(proceso, "recibe", elegido[0], elegido[1])
+        elif azar < 0.8 and len(pendientes) < 3:
+            n_mensajes += 1
+            destino = rng.choice([q for q in range(3) if q != proceso])
+            pendientes.append((f"m{n_mensajes}", proceso, destino))
+            anadir(proceso, "envia", f"m{n_mensajes}", destino)
+        else:
+            anadir(proceso, "local")
+    if n_mensajes < 2 or min(cuenta) < 2:
+        return None
+    return eventos
+
+
+def _relojes_simulados(
+    eventos: list[_EventoDistribuido],
+) -> tuple[dict[str, int], dict[str, tuple[int, ...]], dict[str, tuple[int, list[int]]]]:
+    lamport_proceso, vector_proceso = [0, 0, 0], [[0, 0, 0] for _ in range(3)]
+    marcas: dict[str, tuple[int, list[int]]] = {}
+    lamport, vector, recibido = {}, {}, {}
+    for e in eventos:
+        p = e.proceso
+        if e.tipo == "recibe":
+            marca_l, marca_v = marcas[e.mensaje]
+            recibido[e.nombre] = (marca_l, list(marca_v))
+            lamport_proceso[p] = max(lamport_proceso[p], marca_l)
+            vector_proceso[p] = [max(x, y) for x, y in zip(vector_proceso[p], marca_v)]
+        lamport_proceso[p] += 1
+        vector_proceso[p][p] += 1
+        lamport[e.nombre] = lamport_proceso[p]
+        vector[e.nombre] = tuple(vector_proceso[p])
+        if e.tipo == "envia":
+            marcas[e.mensaje] = (lamport_proceso[p], list(vector_proceso[p]))
+    return lamport, vector, recibido
+
+
+def _pasado_causal(eventos: list[_EventoDistribuido]) -> tuple[dict[str, set[str]], dict[str, int], dict[str, str]]:
+    """Segundo recorrido, sobre el grafo de causalidad: predecesores inmediatos (local anterior y envío del mensaje)."""
+    predecesores: dict[str, list[str]] = {}
+    ultimo = ["", "", ""]
+    envio = {e.mensaje: e.nombre for e in eventos if e.tipo == "envia"}
+    for e in eventos:
+        predecesores[e.nombre] = [x for x in (ultimo[e.proceso], envio.get(e.mensaje, "") if e.tipo == "recibe" else "") if x]
+        ultimo[e.proceso] = e.nombre
+    pasado: dict[str, set[str]] = {}
+    cadena: dict[str, int] = {}
+    previo: dict[str, str] = {}
+
+    def visitar(nombre: str) -> None:
+        if nombre in pasado:
+            return
+        conjunto, mejor = {nombre}, 0
+        for p in predecesores[nombre]:
+            visitar(p)
+            conjunto |= pasado[p]
+            if cadena[p] > mejor:
+                mejor, previo[nombre] = cadena[p], p
+        pasado[nombre], cadena[nombre] = conjunto, mejor + 1
+
+    for e in eventos:
+        visitar(e.nombre)
+    return pasado, cadena, previo
+
+
+def _vector_menor_igual(a, b) -> bool:
+    return all(x <= y for x, y in zip(a, b))
+
+
+def _vector_txt(v) -> str:
+    return "[" + ", ".join(map(str, v)) + "]"
+
+
+def relojes_logicos(rng: random.Random, idioma: str) -> Problema | None:
+    eventos = _historia_distribuida(rng)
+    if eventos is None:
+        return None
+    lamport, vector, recibido = _relojes_simulados(eventos)
+    pasado, cadena, previo = _pasado_causal(eventos)
+    proceso_de = {e.nombre: e.proceso for e in eventos}
+    for e in eventos:
+        _exigir(cadena[e.nombre] == lamport[e.nombre], "relojes: Lamport ≠ cadena causal más larga")
+        por_proceso = [sum(1 for x in pasado[e.nombre] if proceso_de[x] == j) for j in range(3)]
+        _exigir(list(vector[e.nombre]) == por_proceso, "relojes: vector ≠ pasado causal")
+    for a in eventos:
+        for b in eventos:
+            antes = a.nombre != b.nombre and _vector_menor_igual(vector[a.nombre], vector[b.nombre])
+            _exigir(antes == (a.nombre in pasado[b.nombre] and a.nombre != b.nombre), "relojes: orden vectorial ≠ alcanzabilidad")
+            _exigir(not antes or lamport[a.nombre] < lamport[b.nombre], "relojes: a→b sin L(a) < L(b)")
+    modo = rng.choice(("lamport", "vector", "concurrentes", "orden_total"))
+    candidatos = [e.nombre for e in eventos if len(pasado[e.nombre]) > int(e.nombre[1:]) or modo == "concurrentes"]
+    if not candidatos:
+        return None
+    objetivo = rng.choice(candidatos)
+    lineas = []
+    for e in eventos:
+        texto = f"{e.nombre}: L = {lamport[e.nombre]}, V = {_vector_txt(vector[e.nombre])}"
+        if e.tipo == "recibe":
+            marca_l, marca_v = recibido[e.nombre]
+            texto += t(
+                idioma,
+                f" (recibe {e.mensaje} con L = {marca_l} y V = {_vector_txt(marca_v)}: máximo y +1)",
+                f" (receives {e.mensaje} with L = {marca_l} and V = {_vector_txt(marca_v)}: maximum and +1)",
+            )
+        lineas.append(texto)
+    if modo == "lamport":
+        respuesta = lamport[objetivo]
+        pregunta = t(idioma, f"¿Qué marca de Lamport tiene el evento {objetivo}?", f"What Lamport timestamp does event {objetivo} get?")
+        camino = [objetivo]
+        while camino[-1] in previo:
+            camino.append(previo[camino[-1]])
+        comprobacion = t(
+            idioma,
+            f"la cadena causal más larga que termina en {objetivo} tiene {respuesta} eventos: {' → '.join(reversed(camino))}.",
+            f"the longest causal chain ending at {objetivo} has {respuesta} events: {' → '.join(reversed(camino))}.",
+        )
+        _exigir(len(camino) == respuesta, "relojes: camino de Lamport")
+    elif modo == "vector":
+        if rng.random() < 0.5:
+            componente = rng.randrange(3)
+            respuesta = vector[objetivo][componente]
+            pregunta = t(
+                idioma,
+                f"¿Cuánto vale la componente de P{componente + 1} en el reloj vectorial del evento {objetivo}?",
+                f"What is the P{componente + 1} component of the vector clock of event {objetivo}?",
+            )
+            suyos = sorted((x for x in pasado[objetivo] if proceso_de[x] == componente), key=lambda x: int(x[1:]))
+            comprobacion = t(
+                idioma,
+                f"eventos de P{componente + 1} en el pasado causal de {objetivo} (incluido él si es suyo): "
+                f"{', '.join(suyos) or 'ninguno'} → {respuesta}.",
+                f"P{componente + 1} events in the causal past of {objetivo} (itself included if it belongs "
+                f"to it): {', '.join(suyos) or 'none'} → {respuesta}.",
+            )
+        else:
+            respuesta = sum(vector[objetivo])
+            pregunta = t(
+                idioma,
+                f"¿Cuánto suman las tres componentes del reloj vectorial del evento {objetivo}?",
+                f"What is the sum of the three components of the vector clock of event {objetivo}?",
+            )
+            comprobacion = t(
+                idioma,
+                f"la suma cuenta los eventos del pasado causal de {objetivo}, incluido él: {', '.join(sorted(pasado[objetivo]))} "
+                f"→ {len(pasado[objetivo])}.",
+                f"the sum counts the events in the causal past of {objetivo}, itself included: {', '.join(sorted(pasado[objetivo]))} "
+                f"→ {len(pasado[objetivo])}.",
+            )
+            _exigir(respuesta == len(pasado[objetivo]), "relojes: suma vectorial")
+    elif modo == "concurrentes":
+        v_objetivo = vector[objetivo]
+        concurrentes = [
+            e.nombre for e in eventos
+            if not _vector_menor_igual(vector[e.nombre], v_objetivo) and not _vector_menor_igual(v_objetivo, vector[e.nombre])
+        ]
+        respuesta = len(concurrentes)
+        antes = len(pasado[objetivo]) - 1
+        despues = sum(1 for e in eventos if objetivo in pasado[e.nombre] and e.nombre != objetivo)
+        _exigir(respuesta == len(eventos) - 1 - antes - despues, "relojes: concurrentes")
+        pregunta = t(
+            idioma,
+            f"Según los relojes vectoriales, ¿cuántos eventos son concurrentes con {objetivo} (ni ocurren antes ni después)?",
+            f"According to vector clocks, how many events are concurrent with {objetivo} (neither happen before nor after it)?",
+        )
+        lineas.append(t(
+            idioma,
+            f"Concurrentes con {objetivo} (ningún vector ≤ el otro): {', '.join(concurrentes) or 'ninguno'} → {respuesta}.",
+            f"Concurrent with {objetivo} (neither vector ≤ the other): {', '.join(concurrentes) or 'none'} → {respuesta}.",
+        ))
+        comprobacion = t(
+            idioma,
+            f"de los {len(eventos) - 1} otros eventos, {antes} están en su pasado causal y {despues} "
+            f"en su futuro: {len(eventos) - 1} − {antes} − {despues} = {respuesta}.",
+            f"of the {len(eventos) - 1} other events, {antes} are in its causal past and {despues} in "
+            f"its future: {len(eventos) - 1} − {antes} − {despues} = {respuesta}.",
+        )
+    else:
+        orden = sorted(eventos, key=lambda e: (lamport[e.nombre], e.proceso))
+        respuesta = [e.nombre for e in orden].index(objetivo) + 1
+        menores = sum(1 for e in eventos if (lamport[e.nombre], e.proceso) < (lamport[objetivo], proceso_de[objetivo]))
+        _exigir(menores + 1 == respuesta, "relojes: orden total")
+        pregunta = t(
+            idioma,
+            "Se ordenan todos los eventos por (marca de Lamport, número de proceso), desempatando por "
+            f"el proceso de menor número. ¿En qué posición (1 = primero) queda {objetivo}?",
+            "All events are ordered by (Lamport timestamp, process number), breaking ties by the lower "
+            f"process number. In which position (1 = first) does {objetivo} end up?",
+        )
+        lineas.append(t(
+            idioma,
+            f"Orden total: {', '.join(f'{e.nombre}({lamport[e.nombre]})' for e in orden)}; {objetivo} es el {respuesta}.º.",
+            f"Total order: {', '.join(f'{e.nombre}({lamport[e.nombre]})' for e in orden)}; {objetivo} is number {respuesta}.",
+        ))
+        comprobacion = t(
+            idioma,
+            f"{menores} eventos tienen (L, proceso) menor que ({lamport[objetivo]}, P{proceso_de[objetivo] + 1}), "
+            f"así que {objetivo} va en la posición {menores} + 1 = {respuesta}.",
+            f"{menores} events have a smaller (L, process) than ({lamport[objetivo]}, P{proceso_de[objetivo] + 1}), "
+            f"so {objetivo} goes in position {menores} + 1 = {respuesta}.",
+        )
+    descripcion = []
+    for proceso in range(3):
+        partes = []
+        for e in (x for x in eventos if x.proceso == proceso):
+            if e.tipo == "local":
+                partes.append(t(idioma, f"{e.nombre} evento local", f"{e.nombre} local event"))
+            elif e.tipo == "envia":
+                partes.append(t(idioma, f"{e.nombre} envía {e.mensaje} a P{e.otro + 1}", f"{e.nombre} sends {e.mensaje} to P{e.otro + 1}"))
+            else:
+                partes.append(t(idioma, f"{e.nombre} recibe {e.mensaje}", f"{e.nombre} receives {e.mensaje}"))
+        descripcion.append(f"P{proceso + 1}: " + "; ".join(partes))
+    reglas = t(
+        idioma,
+        "Todos los relojes empiezan a 0. Lamport: cada evento suma 1 a su reloj; al recibir, el reloj "
+        "pasa a max(propio, marca del mensaje) + 1. Vectorial: cada evento suma 1 a su componente; "
+        "al recibir, se toma el máximo componente a componente y luego se suma 1 a la propia.",
+        "All clocks start at 0. Lamport: every event adds 1 to its clock; on receive, the clock becomes "
+        "max(own, message timestamp) + 1. Vector: every event adds 1 to its own component; on receive, "
+        "take the component-wise maximum and then add 1 to its own.",
+    )
+    bloque = _bloque("\n".join(descripcion), "text")
+    instruccion = t(
+        idioma,
+        f"Tres procesos intercambian mensajes; los eventos de cada uno, en orden:\n\n{bloque}\n\n{reglas} {pregunta}",
+        f"Three processes exchange messages; each one's events, in order:\n\n{bloque}\n\n{reglas} {pregunta}",
+    )
+    metodo = t(
+        idioma,
+        "Calculo los relojes en un orden compatible con la causalidad (cada recepción después de su envío):",
+        "I compute the clocks in an order consistent with causality (every receive after its send):",
+    )
+    pasos = metodo + "\n\n" + _enumerar(lineas) + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, str(respuesta), "relojes_logicos")
+
+
+# --- 89. TCP, HTTP y DNS: transferencia y protocolo --------------------------------------------------
+
+MODULO_SEQ = 2**32
+
+
+def _texto_trozo(rng: random.Random, longitud: int) -> str:
+    palabras: list[str] = []
+    while len("-".join(palabras)) < longitud:
+        palabras.append(rng.choice(PALABRAS))
+    return "-".join(palabras)[:longitud]
+
+
+def _decodificar_chunked(crudo: bytes) -> bytes:
+    """Decodificador independiente: lee la línea de tamaño, los datos y exige el CRLF tras cada trozo."""
+    cuerpo, posicion = b"", 0
+    while True:
+        fin_linea = crudo.index(b"\r\n", posicion)
+        tamano = int(crudo[posicion:fin_linea], 16)
+        posicion = fin_linea + 2
+        if tamano == 0:
+            _exigir(crudo[posicion:] == b"\r\n", "chunked: falta el CRLF final")
+            return cuerpo
+        cuerpo += crudo[posicion : posicion + tamano]
+        _exigir(crudo[posicion + tamano : posicion + tamano + 2] == b"\r\n", "chunked: trozo sin CRLF")
+        posicion += tamano + 2
+
+
+def _chunked(rng: random.Random, idioma: str) -> tuple[str, str, str, str] | None:
+    tamanos = [rng.randint(5, 60) for _ in range(rng.randint(2, 4))]
+    if max(tamanos) < 16:
+        return None
+    mayusculas = rng.random() < 0.3
+    hexas = [f"{n:X}" if mayusculas else f"{n:x}" for n in tamanos]
+    trozos = [_texto_trozo(rng, n) for n in tamanos]
+    crudo = b"".join(f"{h}\r\n".encode("ascii") + d.encode("ascii") + b"\r\n" for h, d in zip(hexas, trozos)) + b"0\r\n\r\n"
+    decodificado = _decodificar_chunked(crudo)
+    _exigir(len(decodificado) == sum(tamanos) and decodificado == "".join(trozos).encode("ascii"), "chunked: decodificación")
+    en_red = rng.random() < 0.4
+    respuesta = len(crudo) if en_red else sum(tamanos)
+    lineas_cuerpo = [x for h, d in zip(hexas, trozos) for x in (h, d)] + ["0", ""]
+    mensaje = "\n".join(["HTTP/1.1 200 OK", "Content-Type: text/plain", "Transfer-Encoding: chunked", ""] + lineas_cuerpo)
+    pregunta = (
+        t(
+            idioma,
+            "¿Cuántos bytes ocupa en la conexión el cuerpo codificado (desde la primera línea de tamaño "
+            "hasta el CRLF final incluido)?",
+            "How many bytes does the encoded body take on the connection (from the first size line up to and including the final CRLF)?",
+        )
+        if en_red
+        else t(idioma, "¿Cuántos bytes tiene el cuerpo una vez decodificado?", "How many bytes does the body have once decoded?")
+    )
+    instruccion = t(
+        idioma,
+        f"Una respuesta HTTP/1.1 llega así (cada línea termina en CRLF, sin trailers):\n\n{_bloque(mensaje, 'http')}\n\n{pregunta}",
+        f"An HTTP/1.1 response arrives like this (every line ends in CRLF, no trailers):\n\n{_bloque(mensaje, 'http')}\n\n{pregunta}",
+    )
+    lineas = [t(
+        idioma,
+        f"Trozo {i}: tamaño 0x{h} = {n} bytes.",
+        f"Chunk {i}: size 0x{h} = {n} bytes.",
+    ) for i, (h, n) in enumerate(zip(hexas, tamanos), 1)]
+    lineas.append(t(
+        idioma,
+        f"Datos: {' + '.join(map(str, tamanos))} = {sum(tamanos)} bytes; el trozo 0 marca el final.",
+        f"Data: {' + '.join(map(str, tamanos))} = {sum(tamanos)} bytes; the 0 chunk marks the end.",
+    ))
+    if en_red:
+        extra = " + ".join(f"({len(h)} + 2 + 2)" for h in hexas)
+        lineas.append(t(
+            idioma,
+            f"Cada trozo añade su línea de tamaño, su CRLF y el CRLF tras los datos: {extra} = {len(crudo) - sum(tamanos) - 5} "
+            "bytes; el cierre «0» + CRLF + CRLF suma 5.",
+            f"Each chunk adds its size line, its CRLF and the CRLF after the data: {extra} = {len(crudo) - sum(tamanos) - 5} "
+            "bytes; the closing \"0\" + CRLF + CRLF adds 5.",
+        ))
+        lineas.append(f"{sum(tamanos)} + {len(crudo) - sum(tamanos) - 5} + 5 = {len(crudo)}.")
+    metodo = t(
+        idioma,
+        "En chunked cada trozo va precedido por su tamaño en hexadecimal; el tamaño cuenta solo los datos, no los CRLF.",
+        "In chunked encoding each chunk is preceded by its size in hexadecimal; the size counts only the data, not the CRLFs.",
+    )
+    comprobacion = t(
+        idioma,
+        f"construyendo los bytes reales y decodificándolos se obtienen {len(decodificado)} bytes de "
+        f"cuerpo a partir de {len(crudo)} bytes en la conexión.",
+        f"building the real bytes and decoding them yields {len(decodificado)} body bytes out of {len(crudo)} bytes on the connection.",
+    )
+    return instruccion, metodo + "\n\n" + _enumerar(lineas), comprobacion, str(respuesta)
+
+
+def _seq_final(rng: random.Random, idioma: str) -> tuple[str, str, str, str]:
+    isn = MODULO_SEQ - rng.randint(1, 60000) if rng.random() < 0.4 else rng.randrange(MODULO_SEQ)
+    segmentos, tamano = rng.randint(2, 12), rng.choice((536, 1000, 1200, 1448, 1460))
+    preguntar_ack = rng.random() < 0.6
+    con_fin = preguntar_ack and rng.random() < 0.5
+    secuencia = (isn + 1) % MODULO_SEQ
+    for _ in range(segmentos - (0 if preguntar_ack else 1)):
+        secuencia = (secuencia + tamano) % MODULO_SEQ
+    if con_fin:
+        secuencia = (secuencia + 1) % MODULO_SEQ
+    consumido = 1 + (segmentos if preguntar_ack else segmentos - 1) * tamano + (1 if con_fin else 0)
+    _exigir(secuencia == (isn + consumido) % MODULO_SEQ, "seq: paso a paso ≠ fórmula")
+    respuesta = secuencia
+    if preguntar_ack:
+        pregunta = t(
+            idioma,
+            f"¿Qué número de reconocimiento (ACK) envía el servidor después de recibir todo{' y el FIN' if con_fin else ''}?",
+            f"What acknowledgement number (ACK) does the server send after receiving everything{' and the FIN' if con_fin else ''}?",
+        )
+    else:
+        pregunta = t(
+            idioma,
+            "¿Qué número de secuencia lleva el último segmento de datos?",
+            "What sequence number does the last data segment carry?",
+        )
+    instruccion = t(
+        idioma,
+        f"Un cliente TCP elige ISN = {isn}. Tras el handshake envía {segmentos} segmentos de {tamano} "
+        f"bytes de datos cada uno{', y después un FIN' if con_fin else ''}. Los números de secuencia "
+        f"son módulo 2^32. {pregunta} Responde en decimal.",
+        f"A TCP client picks ISN = {isn}. After the handshake it sends {segmentos} segments of {tamano} "
+        f"data bytes each{', and then a FIN' if con_fin else ''}. Sequence numbers are modulo 2^32. "
+        f"{pregunta} Answer in decimal.",
+    )
+    lineas = [t(
+        idioma,
+        f"El SYN consume un número: el primer byte de datos lleva ISN + 1 = {(isn + 1) % MODULO_SEQ}.",
+        f"The SYN consumes one number: the first data byte carries ISN + 1 = {(isn + 1) % MODULO_SEQ}.",
+    )]
+    if preguntar_ack:
+        lineas.append(t(
+            idioma,
+            f"Los datos ocupan {segmentos} × {tamano} = {segmentos * tamano} números.",
+            f"The data take {segmentos} × {tamano} = {segmentos * tamano} numbers.",
+        ))
+        if con_fin:
+            lineas.append(t(idioma, "El FIN también consume un número.", "The FIN also consumes one number."))
+        lineas.append(t(
+            idioma,
+            f"ACK = siguiente byte esperado = ISN + {consumido} = {isn + consumido}",
+            f"ACK = next expected byte = ISN + {consumido} = {isn + consumido}",
+        ))
+    else:
+        lineas.append(t(
+            idioma,
+            f"El último segmento empieza tras {segmentos - 1} segmentos completos: ISN + 1 + {segmentos - 1} "
+            f"× {tamano} = ISN + {consumido} = {isn + consumido}",
+            f"The last segment starts after {segmentos - 1} full segments: ISN + 1 + {segmentos - 1} "
+            f"× {tamano} = ISN + {consumido} = {isn + consumido}",
+        ))
+    if isn + consumido >= MODULO_SEQ:
+        lineas[-1] += t(
+            idioma,
+            f", que supera 2^32: {isn + consumido} − {MODULO_SEQ} = {respuesta}.",
+            f", which exceeds 2^32: {isn + consumido} − {MODULO_SEQ} = {respuesta}.",
+        )
+    else:
+        lineas[-1] += "."
+    metodo = t(
+        idioma,
+        "Cada byte de datos consume un número de secuencia, y también el SYN y el FIN.",
+        "Every data byte consumes one sequence number, and so do SYN and FIN.",
+    )
+    comprobacion = t(
+        idioma,
+        f"({respuesta} − {isn}) mod 2^32 = {(respuesta - isn) % MODULO_SEQ}, exactamente los {consumido} números consumidos.",
+        f"({respuesta} − {isn}) mod 2^32 = {(respuesta - isn) % MODULO_SEQ}, exactly the {consumido} numbers consumed.",
+    )
+    return instruccion, metodo + "\n\n" + _enumerar(lineas), comprobacion, str(respuesta)
+
+
+def _flujo_conexion(tls: str, idioma: str) -> list[str]:
+    flujo = ["→ SYN", "← SYN-ACK"]
+    if tls == "1.2":
+        flujo += [
+            "→ ACK + ClientHello",
+            "← ServerHello, Certificate, ServerHelloDone",
+            "→ ClientKeyExchange, ChangeCipherSpec, Finished",
+            "← ChangeCipherSpec, Finished",
+        ]
+    elif tls == "1.3":
+        flujo += ["→ ACK + ClientHello", "← ServerHello … Finished"]
+    return flujo + [t(
+        idioma,
+        "→ petición GET",
+        "→ GET request",
+    ), t(idioma, "← primer byte de la respuesta", "← first byte of the response")]
+
+
+def _rtts(rng: random.Random, idioma: str) -> tuple[str, str, str, str] | None:
+    tls = rng.choice(("sin", "1.2", "1.3"))
+    peticiones = rng.randint(1, 5)
+    reutiliza = peticiones > 1 and rng.random() < 0.5
+    rtt = rng.choice((10, 20, 25, 40, 50, 80, 100, 150))
+    preparacion = 1 + {"sin": 0, "1.2": 2, "1.3": 1}[tls]
+    total_rtt = preparacion + peticiones if reutiliza else peticiones * (preparacion + 1)
+    flujo = _flujo_conexion(tls, idioma)
+    viajes = (len(flujo) - 2 + 2 * peticiones) if reutiliza else peticiones * len(flujo)
+    _exigir(viajes == 2 * total_rtt, "rtts: viajes de ida ≠ 2 × RTT")
+    en_ms = rng.random() < 0.5
+    respuesta = total_rtt * rtt if en_ms else total_rtt
+    capa = {"sin": t(idioma, "HTTP sin cifrar", "plain HTTP"), "1.2": "HTTPS (TLS 1.2)", "1.3": "HTTPS (TLS 1.3)"}[tls]
+    if peticiones == 1:
+        escenario = t(
+            idioma,
+            f"Un cliente hace una petición {capa} a un servidor con RTT de {rtt} ms.",
+            f"A client makes one {capa} request to a server with a {rtt} ms RTT.",
+        )
+    elif reutiliza:
+        escenario = t(
+            idioma,
+            f"Un cliente hace {peticiones} peticiones {capa} secuenciales (cada una espera a la respuesta anterior) a un servidor "
+            f"con RTT de {rtt} ms, reutilizando la misma conexión (keep-alive).",
+            f"A client makes {peticiones} sequential {capa} requests (each waits for the previous response) to a server "
+            f"with a {rtt} ms RTT, reusing the same connection (keep-alive).",
+        )
+    else:
+        escenario = t(
+            idioma,
+            f"Un cliente hace {peticiones} peticiones {capa} secuenciales (cada una espera a la respuesta anterior) a un servidor "
+            f"con RTT de {rtt} ms, abriendo una conexión nueva para cada una (sin keep-alive).",
+            f"A client makes {peticiones} sequential {capa} requests (each waits for the previous response) to a server "
+            f"with a {rtt} ms RTT, opening a new connection for each one (no keep-alive).",
+        )
+    unidad = t(
+        idioma,
+        "¿cuántos milisegundos pasan",
+        "how many milliseconds pass",
+    ) if en_ms else t(idioma, "¿cuántos RTT pasan", "how many RTTs pass")
+    ultima = t(idioma, "la última respuesta", "the last response") if peticiones > 1 else t(idioma, "la respuesta", "the response")
+    instruccion = t(
+        idioma,
+        f"{escenario} Con handshakes completos (sin reanudación de sesión, 0-RTT ni TCP Fast Open) e ignorando tiempos "
+        f"de transmisión y de proceso, {unidad} desde el primer SYN hasta que llega el primer byte de {ultima}?",
+        f"{escenario} With full handshakes (no session resumption, 0-RTT or TCP Fast Open) and ignoring transmission "
+        f"and processing times, {unidad} from the first SYN until the first byte of {ultima} arrives?",
+    )
+    lineas = [t(
+        idioma,
+        f"Una conexión completa: {' | '.join(flujo)} = {len(flujo)} viajes de ida = {len(flujo) // 2} RTT.",
+        f"One full connection: {' | '.join(flujo)} = {len(flujo)} one-way trips = {len(flujo) // 2} RTT.",
+    )]
+    lineas.append(t(
+        idioma,
+        f"Preparación (TCP{'' if tls == 'sin' else ' + TLS ' + tls}): {preparacion} RTT; cada petición/respuesta: 1 RTT.",
+        f"Setup (TCP{'' if tls == 'sin' else ' + TLS ' + tls}): {preparacion} RTT; each request/response: 1 RTT.",
+    ))
+    if peticiones == 1:
+        lineas.append(t(
+            idioma,
+            f"Una sola petición: {preparacion} + 1 = {total_rtt} RTT.",
+            f"A single request: {preparacion} + 1 = {total_rtt} RTT.",
+        ))
+    elif reutiliza:
+        lineas.append(t(
+            idioma,
+            f"Con keep-alive la preparación se paga una vez: {preparacion} + {peticiones} × 1 = {total_rtt} RTT.",
+            f"With keep-alive the setup is paid once: {preparacion} + {peticiones} × 1 = {total_rtt} RTT.",
+        ))
+    else:
+        lineas.append(t(
+            idioma,
+            f"Sin reutilizar, cada petición paga todo: {peticiones} × ({preparacion} + 1) = {total_rtt} RTT.",
+            f"Without reuse, every request pays everything: {peticiones} × ({preparacion} + 1) = {total_rtt} RTT.",
+        ))
+    if en_ms:
+        lineas.append(f"{total_rtt} × {rtt} ms = {respuesta} ms.")
+    metodo = t(
+        idioma,
+        "Cuento los viajes de ida que tienen que esperar al anterior; dos viajes forman un RTT.",
+        "I count the one-way trips that must wait for the previous one; two trips make one RTT.",
+    )
+    comprobacion = t(
+        idioma,
+        f"enumerando todos los mensajes del cronograma salen {viajes} viajes de ida = {viajes // 2} RTT.",
+        f"listing every message on the timeline gives {viajes} one-way trips = {viajes // 2} RTT.",
+    )
+    return instruccion, metodo + "\n\n" + _enumerar(lineas), comprobacion, str(respuesta)
+
+
+def _cwnd_simulada(cwnd: int, umbral: int, rtts: int) -> list[int]:
+    valores = [cwnd]
+    for _ in range(rtts):
+        cwnd = min(2 * cwnd, umbral) if cwnd < umbral else cwnd + 1
+        valores.append(cwnd)
+    return valores
+
+
+def _duplicaciones_hasta(cwnd: int, umbral: int) -> int:
+    """Menor d con cwnd · 2^d ≥ umbral, sin bucles: longitud en bits de ⌈umbral / cwnd⌉ − 1."""
+    return max(0, (-(-umbral // cwnd) - 1).bit_length())
+
+
+def _cwnd_formula(cwnd: int, umbral: int, rtts: int) -> int:
+    duplicaciones = _duplicaciones_hasta(cwnd, umbral)
+    return min(cwnd * 2**rtts, umbral) if rtts <= duplicaciones else umbral + rtts - duplicaciones
+
+
+def _slow_start(rng: random.Random, idioma: str) -> tuple[str, str, str, str] | None:
+    inicial, umbral = rng.choice((1, 2, 4, 10)), rng.choice((8, 12, 16, 20, 24, 32, 48, 64))
+    if umbral <= inicial:
+        return None
+    rtts = rng.randint(2, 9)
+    perdida = rng.choice(("ninguna", "ninguna", "triple_ack", "timeout"))
+    tramo = _cwnd_simulada(inicial, umbral, rtts)
+    _exigir(tramo[-1] == _cwnd_formula(inicial, umbral, rtts), "slow start: simulación ≠ fórmula")
+    evitacion = t(idioma, "evitación de congestión", "congestion avoidance")
+    lineas = [f"RTT {i}: cwnd = {c} ({'slow start' if tramo[i - 1] < umbral else evitacion})" for i, c in enumerate(tramo[1:], 1)]
+    regla_perdida, extra = "", 0
+    respuesta = tramo[-1]
+    if perdida != "ninguna":
+        extra = rng.randint(2, 6)
+        nuevo_umbral = max(tramo[-1] // 2, 2)
+        reinicio = nuevo_umbral if perdida == "triple_ack" else 1
+        segundo = _cwnd_simulada(reinicio, nuevo_umbral, extra)
+        _exigir(segundo[-1] == _cwnd_formula(reinicio, nuevo_umbral, extra), "slow start: tras la pérdida")
+        respuesta = segundo[-1]
+        if perdida == "triple_ack":
+            causa = t(
+                idioma,
+                "tres ACK duplicados (Reno: ssthresh = cwnd/2 redondeado hacia abajo, mínimo 2, y cwnd = ssthresh)",
+                "three duplicate ACKs (Reno: ssthresh = cwnd/2 rounded down, minimum 2, and cwnd = ssthresh)",
+            )
+        else:
+            causa = t(
+                idioma,
+                "timeout (ssthresh = cwnd/2 redondeado hacia abajo, mínimo 2, y cwnd = 1)",
+                "a timeout (ssthresh = cwnd/2 rounded down, minimum 2, and cwnd = 1)",
+            )
+        regla_perdida = t(
+            idioma,
+            f" Justo después se detecta una pérdida por {causa} y pasan {extra} RTT más sin pérdidas.",
+            f" Right after that a loss is detected through {causa} and {extra} more loss-free RTTs pass.",
+        )
+        lineas.append(t(
+            idioma,
+            f"Pérdida: ssthresh = max({tramo[-1]} // 2, 2) = {nuevo_umbral}; cwnd = {reinicio}.",
+            f"Loss: ssthresh = max({tramo[-1]} // 2, 2) = {nuevo_umbral}; cwnd = {reinicio}.",
+        ))
+        lineas += [f"RTT {rtts}+{i}: cwnd = {c}" for i, c in enumerate(segundo[1:], 1)]
+        comprobacion = t(
+            idioma,
+            f"por fórmula, antes de la pérdida cwnd = {_cwnd_formula(inicial, umbral, rtts)}; después, "
+            f"partiendo de {reinicio} con ssthresh {nuevo_umbral}, {extra} RTT dan {_cwnd_formula(reinicio, nuevo_umbral, extra)}.",
+            f"by formula, before the loss cwnd = {_cwnd_formula(inicial, umbral, rtts)}; afterwards, "
+            f"starting from {reinicio} with ssthresh {nuevo_umbral}, {extra} RTTs give {_cwnd_formula(reinicio, nuevo_umbral, extra)}.",
+        )
+    else:
+        duplicaciones = _duplicaciones_hasta(inicial, umbral)
+        lineales = rtts - duplicaciones
+        if lineales > 0:
+            cierre = t(
+                idioma,
+                f"con {rtts} RTT quedan {lineales} de crecimiento lineal: {umbral} + {lineales} = {respuesta}.",
+                f"with {rtts} RTTs that leaves {lineales} of linear growth: {umbral} + {lineales} = {respuesta}.",
+            )
+        else:
+            cierre = t(
+                idioma,
+                f"con {rtts} RTT solo hay duplicaciones: min({inicial} × 2^{rtts}, {umbral}) = {respuesta}.",
+                f"with {rtts} RTTs there is only doubling: min({inicial} × 2^{rtts}, {umbral}) = {respuesta}.",
+            )
+        comprobacion = t(
+            idioma,
+            f"llegar a ssthresh = {umbral} desde {inicial} cuesta {duplicaciones} RTT duplicando; {cierre}",
+            f"reaching ssthresh = {umbral} from {inicial} takes {duplicaciones} RTTs of doubling; {cierre}",
+        )
+    instruccion = t(
+        idioma,
+        f"Una conexión TCP empieza con cwnd = {inicial} segmentos y ssthresh = {umbral}. Por cada RTT "
+        "sin pérdidas, mientras cwnd < ssthresh la ventana se duplica sin pasar de ssthresh (slow start); "
+        f"a partir de ssthresh crece 1 segmento por RTT. Pasan {rtts} RTT sin pérdidas.{regla_perdida} "
+        "¿Cuántos segmentos vale cwnd al final?",
+        f"A TCP connection starts with cwnd = {inicial} segments and ssthresh = {umbral}. For each loss-free "
+        "RTT, while cwnd < ssthresh the window doubles without exceeding ssthresh (slow start); from "
+        f"ssthresh on it grows by 1 segment per RTT. {rtts} loss-free RTTs pass.{regla_perdida} How "
+        "many segments is cwnd at the end?",
+    )
+    metodo = t(idioma, "Aplico la regla RTT a RTT:", "I apply the rule one RTT at a time:")
+    return instruccion, metodo + "\n\n" + _enumerar(lineas), comprobacion, str(respuesta)
+
+
+def _dns_ttl(rng: random.Random, idioma: str) -> tuple[str, str, str, str]:
+    guardado = dt.datetime(2026, 3, 1, rng.randint(0, 20), rng.randint(0, 59), rng.randint(0, 59))
+    segundos_dia = guardado.hour * 3600 + guardado.minute * 60 + guardado.second
+    submodo = rng.choice(("restante", "hasta", "cadena"))
+    if submodo == "cadena":
+        ttls = [rng.choice((300, 600, 1800, 3600, 7200)), rng.choice((60, 120, 300, 600, 3600)), rng.choice((20, 30, 60, 120, 300))]
+        nombres = ["www.example.com", "cdn.example.net", "edge.example.net"]
+        if rng.random() < 0.4:
+            ttls, nombres = [ttls[0], ttls[2]], [nombres[0], nombres[2]]
+        rng.shuffle(ttls)
+        pasado = rng.randint(1, min(ttls) - 1)
+        restantes = [x - pasado for x in ttls]
+        respuesta = min(ttls) - pasado
+        _exigir(respuesta == min(restantes) and respuesta > 0, "dns: cadena")
+        registros = [f"{nombres[i]}. {ttls[i]} IN CNAME {nombres[i + 1]}." for i in range(len(nombres) - 1)]
+        registros.append(f"{nombres[-1]}. {ttls[-1]} IN A 203.0.113.{rng.randint(1, 254)}")
+        bloque = _bloque("\n".join(registros), "text")
+        instruccion = t(
+            idioma,
+            "Un resolutor guarda en caché, en el mismo instante, esta cadena de respuesta (la segunda "
+            f"columna es el TTL en segundos):\n\n{bloque}\n\nHan pasado {pasado} s. ¿Durante cuántos "
+            f"segundos más puede resolver {nombres[0]} hasta la dirección IP usando solo la caché?",
+            "A resolver caches, at the same instant, this response chain (the second column is the TTL "
+            f"in seconds):\n\n{bloque}\n\n{pasado} s have passed. For how many more seconds can it resolve "
+            f"{nombres[0]} all the way to the IP address using only the cache?",
+        )
+        lineas = [t(
+            idioma,
+            f"{nombres[i]}: quedan {ttls[i]} − {pasado} = {restantes[i]} s.",
+            f"{nombres[i]}: {ttls[i]} − {pasado} = {restantes[i]} s left.",
+        ) for i in range(len(nombres))]
+        lineas.append(t(
+            idioma,
+            f"La cadena se rompe cuando caduca el primer eslabón: min = {respuesta} s.",
+            f"The chain breaks when the first link expires: min = {respuesta} s.",
+        ))
+        metodo = t(
+            idioma,
+            "Cada registro caduca por separado y hacen falta todos para llegar a la IP.",
+            "Each record expires separately and all of them are needed to reach the IP.",
+        )
+        comprobacion = t(
+            idioma,
+            f"el TTL más corto es {min(ttls)} s; {min(ttls)} − {pasado} = {respuesta}.",
+            f"the shortest TTL is {min(ttls)} s; {min(ttls)} − {pasado} = {respuesta}.",
+        )
+        return instruccion, metodo + "\n\n" + _enumerar(lineas), comprobacion, str(respuesta)
+    ttl = rng.choice((60, 120, 300, 600, 900, 1800, 3600, 7200, 10800))
+    caduca = guardado + dt.timedelta(seconds=ttl)
+    _exigir(caduca.day == guardado.day and caduca.hour * 3600 + caduca.minute * 60 + caduca.second == segundos_dia + ttl, "dns: caducidad")
+    registro = f"api.example.com. {ttl} IN A 198.51.100.{rng.randint(1, 254)}"
+    if submodo == "hasta":
+        respuesta = caduca.strftime("%H:%M:%S")
+        instruccion = t(
+            idioma,
+            f"A las {guardado.strftime('%H:%M:%S')} un resolutor guarda en caché la respuesta `{registro}` "
+            "(TTL en segundos). ¿Hasta qué hora (HH:MM:SS) puede servirla desde la caché?",
+            f"At {guardado.strftime('%H:%M:%S')} a resolver caches the answer `{registro}` (TTL in seconds). "
+            "Until what time (HH:MM:SS) can it serve it from the cache?",
+        )
+        lineas = [
+            f"TTL = {ttl} s = {ttl // 3600} h {ttl % 3600 // 60} min {ttl % 60} s.",
+            f"{guardado.strftime('%H:%M:%S')} + {ttl} s = {respuesta}.",
+        ]
+        comprobacion = t(
+            idioma,
+            f"en segundos desde medianoche: {segundos_dia} + {ttl} = {segundos_dia + ttl} = {respuesta}.",
+            f"in seconds since midnight: {segundos_dia} + {ttl} = {segundos_dia + ttl} = {respuesta}.",
+        )
+        metodo = t(
+            idioma,
+            "El TTL cuenta desde que el resolutor guardó la respuesta.",
+            "The TTL counts from when the resolver stored the answer.",
+        )
+        return instruccion, metodo + "\n\n" + _enumerar(lineas), comprobacion, respuesta
+    pasado = rng.randint(1, ttl - 1)
+    consulta = guardado + dt.timedelta(seconds=pasado)
+    respuesta = ttl - pasado
+    _exigir((caduca - consulta).total_seconds() == respuesta, "dns: restante")
+    instruccion = t(
+        idioma,
+        f"A las {guardado.strftime('%H:%M:%S')} un resolutor guarda en caché la respuesta `{registro}` "
+        f"(TTL en segundos). A las {consulta.strftime('%H:%M:%S')} un cliente pregunta por el mismo "
+        "nombre. ¿Qué TTL, en segundos, lleva la respuesta servida desde la caché?",
+        f"At {guardado.strftime('%H:%M:%S')} a resolver caches the answer `{registro}` (TTL in seconds). "
+        f"At {consulta.strftime('%H:%M:%S')} a client asks for the same name. What TTL, in seconds, "
+        "does the answer served from the cache carry?",
+    )
+    lineas = [
+        t(
+            idioma,
+            f"Tiempo en caché: {consulta.strftime('%H:%M:%S')} − {guardado.strftime('%H:%M:%S')} = {pasado} s.",
+            f"Time in cache: {consulta.strftime('%H:%M:%S')} − {guardado.strftime('%H:%M:%S')} = {pasado} s.",
+        ),
+        t(
+            idioma,
+            f"El resolutor descuenta ese tiempo: {ttl} − {pasado} = {respuesta} s.",
+            f"The resolver subtracts that time: {ttl} − {pasado} = {respuesta} s.",
+        ),
+    ]
+    metodo = t(
+        idioma,
+        "Un resolutor no devuelve el TTL original, sino lo que le queda a su copia.",
+        "A resolver does not return the original TTL but what is left of its copy.",
+    )
+    comprobacion = t(
+        idioma,
+        f"la copia caduca a las {caduca.strftime('%H:%M:%S')}; de {consulta.strftime('%H:%M:%S')} a esa hora hay {respuesta} s.",
+        f"the copy expires at {caduca.strftime('%H:%M:%S')}; from {consulta.strftime('%H:%M:%S')} to then there are {respuesta} s.",
+    )
+    return instruccion, metodo + "\n\n" + _enumerar(lineas), comprobacion, str(respuesta)
+
+
+def tcp_http(rng: random.Random, idioma: str) -> Problema | None:
+    modo = rng.choice(("chunked", "seq_final", "rtts", "slow_start", "dns_ttl"))
+    generador = {"chunked": _chunked, "seq_final": _seq_final, "rtts": _rtts, "slow_start": _slow_start, "dns_ttl": _dns_ttl}[modo]
+    resultado = generador(rng, idioma)
+    if resultado is None:
+        return None
+    instruccion, desarrollo, comprobacion, respuesta = resultado
+    pasos = desarrollo + f"\n\n{_comprobacion(idioma)}: {comprobacion}"
+    return Problema(instruccion, pasos, respuesta, "tcp_http")
+
+
 # --- Registro y orquestación -----------------------------------------------------------------------
 
 FAMILIAS: dict[str, Generador] = {
@@ -6817,6 +11320,27 @@ FAMILIAS: dict[str, Generador] = {
     "costes_nube": costes_nube,
     "probabilidad": probabilidad,
     "compresion": compresion,
+    "detectar_error": detectar_error,
+    "calendario": calendario,
+    "teoria_colas": teoria_colas,
+    "indices_btree": indices_btree,
+    "planificacion_tiempo_real": planificacion_tiempo_real,
+    "grafos_avanzados": grafos_avanzados,
+    "slo_presupuesto": slo_presupuesto,
+    "kubernetes_recursos": kubernetes_recursos,
+    "vector_dinamico": vector_dinamico,
+    "ensamblador": ensamblador,
+    "codigos_error": codigos_error,
+    "colas_mensajes": colas_mensajes,
+    "precedencia_operadores": precedencia_operadores,
+    "automatas": automatas,
+    "filtro_bloom": filtro_bloom,
+    "cobertura_ramas": cobertura_ramas,
+    "git_estado": git_estado,
+    "sistema_construccion": sistema_construccion,
+    "hashing_consistente": hashing_consistente,
+    "relojes_logicos": relojes_logicos,
+    "tcp_http": tcp_http,
 }
 INTENTOS_POR_HUECO = 60
 

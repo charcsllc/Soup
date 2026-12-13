@@ -13,9 +13,10 @@ en `entrenamiento.toml` (y al valor por defecto de `ConfigDatos.carpetas` en
 `motor/configuracion.py`). El archivo GRPO reserva automáticamente sus 10 últimas filas para
 la evaluación, igual que `03_razonamiento/05_grpo_verificable`.
 
-Nota (2026-12-12): ya existe `03_razonamiento/06_grpo_ingenieria_generado` (3000 filas generadas
-por `_generador_ingenieria.py`, 68 familias) con problemas numéricos de bits, structs, CIDR, IPv6,
-cachés, planificación, grafos, checksums, SQL, shell, cron, probabilidad, electrónica, etc. El
+Nota (2026-12-12): ya existe `03_razonamiento/06_grpo_ingenieria_generado` (6000 filas generadas
+por `_generador_ingenieria.py`, 89 familias) con problemas numéricos de bits, structs, CIDR, IPv6,
+cachés, planificación, grafos, checksums, SQL, shell, cron, probabilidad, electrónica, git,
+Makefiles, autómatas, códigos de error, teoría de colas, relojes lógicos, etc. El
 `10_grpo_verificable_ingenieria` de este
 bloque debe complementarlo, no repetirlo: problemas con enunciado largo, varios pasos de
 modelado y datos del usuario (logs, tablas, código), que un generador de plantillas no produce.

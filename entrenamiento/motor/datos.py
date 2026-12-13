@@ -207,6 +207,24 @@ def preparar_ejemplos(
     return ejemplos, resumen
 
 
+def filas_que_caben(tokenizador: Tokenizador, filas: Sequence[Fila], max_longitud: int, cuantas: int) -> list[Fila]:
+    """Las primeras `cuantas` filas que, tokenizadas, caben en `max_longitud` sin truncar y enseñan al asistente.
+
+    Para muestras pequeñas (autotest) no basta con tomar las primeras filas de la mezcla: una fila cuyo
+    prompt ya desborda la longitud se descartaría y la muestra dependería de la composición del dataset.
+    """
+    elegidas: list[Fila] = []
+    for fila in filas:
+        ejemplo = tokenizar(tokenizador, fila)
+        if len(ejemplo.input_ids) <= max_longitud and ejemplo.tokens_asistente > 0:
+            elegidas.append(fila)
+            if len(elegidas) == cuantas:
+                return elegidas
+    raise ValueError(
+        f"solo {len(elegidas)} de {len(filas)} filas caben en {max_longitud} tokens; se necesitan {cuantas}"
+    )
+
+
 def orden_de_epoca(n_ejemplos: int, epoca: int, semilla: int) -> list[int]:
     """Permutación determinista de los índices para una época dada (reanudable)."""
     orden = list(range(n_ejemplos))

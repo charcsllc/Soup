@@ -127,6 +127,25 @@ def _archivos_a_copiar(carpeta_base: Path) -> list[Path]:
     )
 
 
+def fusion_de_referencia(carpeta_base: Path, carpeta_adaptador: Path) -> torch.nn.Module:
+    """Base+adaptador fusionados por PEFT en f32 y redondeados a bf16 solo en los parámetros: la referencia
+    exacta con la que comparar el checkpoint de `fusionar`.
+
+    Comparar contra la suma sin redondear hace que un modelo diminuto aleatorio amplifique el redondeo bf16
+    hasta décimas en los logits; redondear el modelo entero con `.to(bfloat16)` degradaría los buffers f32
+    de RoPE y haría la diferencia depender de la longitud de la secuencia.
+    """
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM
+
+    base = AutoModelForCausalLM.from_pretrained(str(carpeta_base), dtype=torch.float32)
+    referencia = PeftModel.from_pretrained(base, str(carpeta_adaptador)).merge_and_unload()
+    with torch.no_grad():
+        for parametro in referencia.parameters():
+            parametro.copy_(parametro.to(torch.bfloat16).float())
+    return referencia
+
+
 def fusionar(carpeta_base: Path, carpeta_adaptador: Path, destino: Path, repo_id: str = "") -> InformeDeFusion:
     """Crea en `destino` el checkpoint fusionado. Falla si alguna clave del adaptador no existe en el base."""
     parches, config = cargar_parches(carpeta_adaptador)

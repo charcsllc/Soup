@@ -6,7 +6,7 @@ import torch
 
 from motor.configuracion import ConfigLora, ConfigModelo
 from motor.entrenar import guardar_adaptador
-from motor.fusionar import cargar_parches, fusionar, leer_cabecera, parchear_safetensors
+from motor.fusionar import cargar_parches, fusion_de_referencia, fusionar, leer_cabecera, parchear_safetensors
 
 CPU = torch.device("cpu")
 
@@ -67,7 +67,6 @@ def test_parchear_safetensors_cambia_solo_los_tensores_afectados(
 def test_fusionar_produce_un_checkpoint_cargable_equivalente_a_base_mas_adaptador(
     modelo_diminuto: Path, adaptador_aleatorio: Path, tmp_path: Path
 ):
-    from peft import PeftModel
     from transformers import AutoModelForCausalLM
 
     informe = fusionar(modelo_diminuto, adaptador_aleatorio, tmp_path / "fusionado", repo_id="org/modelo")
@@ -76,13 +75,11 @@ def test_fusionar_produce_un_checkpoint_cargable_equivalente_a_base_mas_adaptado
     assert "org/modelo" in (tmp_path / "fusionado" / "AVISO_DE_ORIGEN.md").read_text(encoding="utf-8")
     assert (tmp_path / "fusionado" / "tokenizer.json").is_file() and (tmp_path / "fusionado" / "config.json").is_file()
     fusionado = AutoModelForCausalLM.from_pretrained(str(tmp_path / "fusionado"), dtype=torch.float32)
-    referencia = PeftModel.from_pretrained(
-        AutoModelForCausalLM.from_pretrained(str(modelo_diminuto), dtype=torch.float32), str(adaptador_aleatorio)
-    )
+    referencia = fusion_de_referencia(modelo_diminuto, adaptador_aleatorio)
     ids = torch.tensor([[2, 105, 2364, 107, 9259, 106, 107, 105, 4368, 107]])
     with torch.no_grad():
         a, b = fusionado(input_ids=ids).logits, referencia(input_ids=ids).logits
-    assert (a - b).abs().max().item() < 0.05  # una única redondeo a bf16 al escribir los pesos fusionados
+    assert (a - b).abs().max().item() < 1e-3  # misma fusión y mismo redondeo a bf16: solo empates de redondeo
     sin_lora = AutoModelForCausalLM.from_pretrained(str(modelo_diminuto), dtype=torch.float32)
     with torch.no_grad():
         c = sin_lora(input_ids=ids).logits

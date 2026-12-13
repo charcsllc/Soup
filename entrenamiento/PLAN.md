@@ -119,10 +119,10 @@ hiperparámetros están en `entrenamiento.toml` y se pueden cambiar sin tocar c�
 ## 6. Datos
 
 - Existentes y validados: `01_espanol` (120), `02_programacion` (360), `03_razonamiento`
-  (120 + 40 verificables escritos a mano + 3000 verificables generados), `04_frameworks` (540),
-  `05_sistemas` (240). Total 4420 filas y ≈2,42 M tokens; mediana 271 tokens (983 sin el GRPO
+  (120 + 40 verificables escritos a mano + 6000 verificables generados), `04_frameworks` (540),
+  `05_sistemas` (240). Total 7420 filas y ≈3,31 M tokens; mediana 264 tokens (983 sin el GRPO
   generado), máximo 3.546.
-- GRPO generado por código (`_fuentes/03_razonamiento/_generador_ingenieria.py`): 68 familias
+- GRPO generado por código (`_fuentes/03_razonamiento/_generador_ingenieria.py`): 89 familias
   de problemas de ingeniería parametrizados; el código construye enunciado, solución paso a paso
   y respuesta, y verifica la respuesta por un segundo camino. Se regenera con `generar.py` y se
   amplía añadiendo familias o subiendo `N_FILAS`, sin escribir filas a mano.
@@ -146,26 +146,26 @@ hiperparámetros están en `entrenamiento.toml` y se pueden cambiar sin tocar c�
 
 ## 8. Estimación de tiempo
 
-Con ≈2,4 M tokens por época (4420 filas, incluidos `05_sistemas` y el GRPO generado) y 3 épocas, en una RTX 4060 de 8 GB con
+Con ≈3,3 M tokens por época (7420 filas, incluidos `05_sistemas` y el GRPO generado) y 3 épocas, en una RTX 4060 de 8 GB con
 NF4 + LoRA + checkpointing la velocidad esperada está entre 300 y 800 tokens/s (un modelo de 4B
-efectivos recalcula las activaciones y descuantiza NF4 en cada paso): entre 2,5 y 7 horas de
+efectivos recalcula las activaciones y descuantiza NF4 en cada paso): entre 3,5 y 9 horas de
 entrenamiento, más la descarga de 16 GB. La sonda inicial imprime la cifra real y la ETA antes de
 empezar; cada paso vuelve a imprimirla con el ritmo medido.
 
 ## 9. Estado al cerrar la sesión de 2026-12-12
 
-Hecho y verificado en CPU: motor completo (`motor/`), 86 tests, autotest de extremo a extremo,
+Hecho y verificado en CPU: motor completo (`motor/`), 110 tests, autotest de extremo a extremo,
 `iniciar.py` probado desde cero en una copia limpia con el Python 3.14 del sistema (descarga uv
 con suma comprobada → Python 3.12 gestionado → `.venv` → dependencias con `--torch-backend auto`
 → relanzado del motor), README y configuración.
 
-Datos completos: 52 archivos fuente (50 de conversación y 2 GRPO verificables), 4420 filas
-(≈2,42 M tokens), todos validados con `generar.py` con avisos tratados como errores. El segundo
-GRPO (`03_razonamiento/06_grpo_ingenieria_generado`, 3000 filas) lo produce
-`_generador_ingenieria.py`: 68 familias de problemas de ingeniería cuya solución paso a paso y
-respuesta calcula código y comprueba por un segundo camino, con 23 tests propios que repiten las
+Datos completos: 52 archivos fuente (50 de conversación y 2 GRPO verificables), 7420 filas
+(≈3,31 M tokens), todos validados con `generar.py` con avisos tratados como errores. El segundo
+GRPO (`03_razonamiento/06_grpo_ingenieria_generado`, 6000 filas) lo produce
+`_generador_ingenieria.py`: 89 familias de problemas de ingeniería cuya solución paso a paso y
+respuesta calcula código y comprueba por un segundo camino, con 45 tests propios que repiten las
 comprobaciones con implementaciones independientes (`sqlite3`, `ipaddress`, `struct`, `datetime`,
-la shell real…). El bloque `06_razonamiento_aplicado` (12 archivos: comprensión de código, lectura de
+la shell real, `git` y `make` reales…). El bloque `06_razonamiento_aplicado` (12 archivos: comprensión de código, lectura de
 errores, requisitos, planificación, matemáticas aplicadas, invariantes, rendimiento, criterio,
 algoritmos paso a paso, GRPO de ingeniería, semántica de lenguajes, concurrencia razonada) está
 planificado tema a tema en `_fuentes/06_razonamiento_aplicado/PLAN_DEL_BLOQUE.md` y descrito en

@@ -129,17 +129,21 @@ arquitectura limpia aplicadas (no de catecismo), diseño de APIs, esquemas de da
 escalado, migraciones. `05` GRPO: 40 problemas verificables de matemáticas/lógica/
 programación (salida numérica o corta) con solución paso a paso y línea final
 `#### <respuesta>`; respuestas no ambiguas (un número, una palabra, una expresión). `06` GRPO
-generado por código (`_generador_ingenieria.py`, 3000 filas): problemas de ingeniería con
-respuesta comprobable, repartidos entre 68 familias (bases, bits, desbordamientos, endianness,
+generado por código (`_generador_ingenieria.py`, 6000 filas): problemas de ingeniería con
+respuesta comprobable, repartidos entre 89 familias (bases, bits, desbordamientos, endianness,
 registros, punto fijo, IEEE 754, trazas, bucles, recursión, ordenación, montículos, RPN,
-programación dinámica, cadenas, conjuntos, JSON, structs, paginación, mapas de memoria, cachés,
-planificación, fechas, zonas horarias, tiempo Unix, cron, permisos, shell, CIDR, IPv6, red, cachés
-HTTP, SQL en SQLite, regex, semver, capacidad, Little/Amdahl, tiempo de CPU, E/S y RAID,
-limitadores de tasa, backoff, quórums, disponibilidad, costes de nube, combinatoria, probabilidad,
-estadística, modular, matrices, entropía, compresión, electrónica, baterías, microcontroladores,
-lógica digital, multimedia, métricas de ML, redes neuronales y memoria de LLM); la solución la
-calcula el código y la verifica por un segundo camino, con un 11 % de filas en inglés. Se amplía
-con familias nuevas, no con filas.
+programación dinámica, cadenas, conjuntos, JSON, precedencia en C, ensamblador didáctico,
+autómatas, cobertura de ramas, vectores dinámicos, structs, paginación, mapas de memoria, cachés,
+planificación de CPU y de tiempo real, índices B+, fechas, calendario, zonas horarias, tiempo Unix,
+cron, permisos, shell, git, Makefiles/Docker/CI, CIDR, IPv6, red, cachés HTTP, TCP/HTTP/DNS, SQL en
+SQLite, regex, semver, capacidad, Little/Amdahl, teoría de colas, tiempo de CPU, E/S y RAID,
+limitadores de tasa, backoff, quórums, hashing consistente, relojes lógicos, colas de mensajes,
+SLO, Kubernetes, filtros de Bloom, disponibilidad, costes de nube, combinatoria, probabilidad,
+estadística, modular, matrices, entropía, compresión, códigos de error, electrónica, baterías,
+microcontroladores, lógica digital, multimedia, métricas de ML, redes neuronales, memoria de LLM y
+la metafamilia `detectar_error`, que pide el primer paso incorrecto de una solución alterada); la
+solución la calcula el código y la verifica por un segundo camino, con un 11 % de filas en inglés.
+Se amplía con familias nuevas, no con filas.
 
 **04_frameworks**: por archivo, los frameworks que nombra el archivo. Cubre: estructura de
 proyecto, estado/datos, enrutado, formularios y validación, acceso a datos, autenticación,

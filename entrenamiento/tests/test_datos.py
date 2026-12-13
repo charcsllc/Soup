@@ -10,6 +10,7 @@ from motor.datos import (
     Fila,
     ajustar_longitud,
     alpaca_a_mensajes,
+    filas_que_caben,
     leer_carpetas,
     orden_de_epoca,
     preparar_ejemplos,
@@ -113,6 +114,14 @@ def test_tokenizar_marca_solo_al_asistente_y_su_cierre(tokenizador):
         [ejemplo.input_ids[i] for i in range(len(ejemplo.input_ids)) if i not in etiquetados]
     )
     assert "Hola" in decodificado_resto and "Bien" in decodificado_resto and "Buenas" not in decodificado_resto
+
+
+def test_filas_que_caben_salta_las_filas_cuyo_prompt_ya_desborda(tokenizador):
+    larga = Fila(({"role": "user", "content": "palabra " * 400}, {"role": "assistant", "content": "sí"}), "larga")
+    corta = Fila(({"role": "user", "content": "¿Cuánto es 2 + 2?"}, {"role": "assistant", "content": "4"}), "corta")
+    assert filas_que_caben(tokenizador, [larga, corta, larga, corta, corta], 64, 2) == [corta, corta]
+    with pytest.raises(ValueError, match="caben"):
+        filas_que_caben(tokenizador, [larga, corta], 64, 2)
 
 
 def test_preparar_ejemplos_sobre_los_datos_reales_mantiene_la_propiedad_de_prefijo(tokenizador):
